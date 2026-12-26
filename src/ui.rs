@@ -1,6 +1,7 @@
 //! Small drawn parts of the interface: icons, buttons and the file tree.
+use crate::store;
 use crate::theme::Theme;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -124,12 +125,17 @@ pub fn fit(p: &egui::Painter, s: &str, f: &FontId, w: f32) -> String {
 pub fn badge(name: &str, th: &Theme) -> (&'static str, Color32) {
     match name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).as_deref() {
         Some("c") => ("C", th.keyword),
-        Some("cpp" | "cc" | "cxx") => ("C+", th.types),
-        Some("h" | "hpp" | "hh" | "hxx") => ("H", th.macros),
+        Some("cpp") => ("C+", th.types),
+        Some("txt") => ("T", th.string),
         _ => ("-", th.dim),
     }
 }
 
+pub enum Pick {
+    Open(PathBuf),
+    /// "New file" was chosen for this folder.
+    NewIn(PathBuf),
+}
 /// The files of one folder, read only when a level is opened.
 #[derive(Default)]
 pub struct Tree {
@@ -145,6 +151,12 @@ impl Tree {
             self.root = root;
         }
     }
+    /// Open the levels above a file, so it can be seen.
+    pub fn reveal(&mut self, file: &Path) {
+        if let Some(r) = self.root.clone() {
+            self.open.extend(file.ancestors().skip(1).take_while(|d| *d != r && d.starts_with(&r)).map(Path::to_path_buf));
+        }
+    }
     pub fn refresh(&mut self) {
         self.cache.clear();
     }
@@ -158,10 +170,9 @@ impl Tree {
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().to_string();
                     let d = e.path().is_dir();
-                    let ext = n.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
-                    // Hide what nobody edits: hidden files and build products.
-                    let skip = n.starts_with('.') || (!d && matches!(ext.as_str(), "exe" | "o" | "obj" | "out" | "a" | "dll" | "so" | "pdb" | "ilk"));
-                    (!skip).then(|| (e.path(), n, d))
+                    // Only files Kasi opens, and folders that hold some.
+                    let show = !n.starts_with('.') && if d { store::worth_showing(&e.path(), &mut 3000) } else { store::allowed(&e.path()) };
+                    show.then(|| (e.path(), n, d))
                 })
                 .collect();
             v.sort_by_key(|x| (!x.2, x.1.to_lowercase()));
@@ -177,8 +188,7 @@ impl Tree {
             }
         }
     }
-    /// Returns a file to open.
-    pub fn show(&mut self, ui: &mut Ui, th: &Theme, active: Option<&Path>) -> Option<PathBuf> {
+    pub fn show(&mut self, ui: &mut Ui, th: &Theme, active: Option<&Path>) -> Option<Pick> {
         let root = self.root.clone()?;
         let mut rows = vec![];
         self.rows(&root, 0, &mut rows);
@@ -203,13 +213,20 @@ impl Tree {
                 let f = FontId::proportional(13.0);
                 let t = fit(p, name, &f, r.right() - x - 28.0);
                 p.text(pos2(x + 22.0, r.center().y), Align2::LEFT_CENTER, t, f, c);
+                let place = if *dir { path.clone() } else { path.parent().unwrap_or(&root).to_path_buf() };
+                resp.context_menu(|ui| {
+                    if ui.button("New file here").clicked() {
+                        pick = Some(Pick::NewIn(place));
+                        ui.close();
+                    }
+                });
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if *dir {
                         if !self.open.remove(path) {
                             self.open.insert(path.clone());
                         }
                     } else {
-                        pick = Some(path.clone());
+                        pick = Some(Pick::Open(path.clone()));
                     }
                 }
             }

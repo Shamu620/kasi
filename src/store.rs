@@ -24,13 +24,15 @@ pub struct Settings {
     pub open: Vec<PathBuf>,
     pub active: usize,
     pub debug: bool,
+    /// Last choice in the New file box: 0 C, 1 C++, 2 text.
+    pub kind: usize,
     pub sidebar: bool,
     pub folder: Option<PathBuf>,
     pub files: Vec<PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, sidebar: true, folder: None, files: vec![] }
+        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, kind: 0, sidebar: true, folder: None, files: vec![] }
     }
 }
 impl Settings {
@@ -71,6 +73,66 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// What is wrong with a file name, in words, or None if it is fine on Windows and elsewhere.
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
+    if name.trim().is_empty() || name.starts_with('.') {
+        Some("Type a name first")
+    } else if name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c)) {
+        Some("A name cannot contain < > : \" / \\ | ? *")
+    } else if name.split('.').rev().nth(1).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "h" | "hpp" | "cc" | "cxx" | "py" | "js" | "java" | "rs" | "md" | "json" | "exe")) {
+        Some(ONLY)
+    } else if reserved {
+        Some("Windows keeps that name for itself")
+    } else if name.len() > 200 {
+        Some("That name is too long")
+    } else {
+        None
+    }
+}
+/// The file name for what was typed: "sum" as C becomes sum.c, and "sum.txt" stays as it is.
+pub fn with_ext(typed: &str, ext: &str) -> String {
+    let t = typed.trim().trim_end_matches('.');
+    match t.rsplit_once('.') {
+        Some((_, e)) if KINDS.contains(&e.to_ascii_lowercase().as_str()) => t.to_string(),
+        _ => format!("{t}.{ext}"),
+    }
+}
+/// Everything Kasi shows and opens: C, C++ and plain text. Nothing else appears in it.
+pub const KINDS: [&str; 3] = ["c", "cpp", "txt"];
+pub const ONLY: &str = "Kasi works with .c, .cpp and .txt files";
+fn ext(p: &Path) -> String {
+    p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()
+}
+pub fn allowed(p: &Path) -> bool {
+    KINDS.contains(&ext(p).as_str())
+}
+pub fn is_text(p: &Path) -> bool {
+    ext(p) == "txt"
+}
+/// Whether a folder holds anything Kasi can show, at any depth. Gives up, and says yes, after a lot of looking.
+pub fn worth_showing(dir: &Path, budget: &mut usize) -> bool {
+    let mut inner = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        // Links are not followed: they may lead in circles.
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_dir() {
+            if !e.file_name().to_string_lossy().starts_with('.') {
+                inner.push(e.path());
+            }
+        } else if allowed(&e.path()) {
+            return true;
+        }
+    }
+    inner.iter().any(|d| worth_showing(d, budget))
 }
 
 /// Text plus whether it had to be read as Latin-1 (not valid UTF-8).

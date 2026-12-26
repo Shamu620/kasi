@@ -9,6 +9,8 @@ pub mod syntax;
 pub mod term;
 pub mod theme;
 pub mod toolchain;
+pub mod raster;
 mod ui;
 mod view;
+pub mod window;
 pub mod store;

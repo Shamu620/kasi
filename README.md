@@ -1,14 +1,49 @@
 # Kasi
 
-A fast, light editor for C and C++ only. No AI, no accounts, no telemetry, and no network access.
+**A lightning-fast C and C++ editor for people who are learning.**
 
-## Get the Windows app
+*Kasi* is Swahili for *speed*. Open it, write code, press **Run**. That's all there is to it.
 
-**With GitHub (nothing to install).** Put this folder in a new GitHub repository. The *Build Kasi for Windows* action starts by itself, tests everything on Windows, and leaves **Kasi-Windows** under *Actions > the latest run > Artifacts*. Unzip it anywhere and open `Kasi.exe`.
+![Kasi running a program](assets/screenshot.png)
 
-**On your own computer.** Install [Rust](https://rustup.rs) and [Python](https://www.python.org), then double-click `build-windows.bat`.
+## Why Kasi
 
-You also need a C/C++ compiler. The MinGW that comes with Code::Blocks or CLion is found by itself; otherwise choose its folder in Settings.
+**Ready in about 2 seconds.** Some heavier editors take 15 to 20 seconds to start on the same laptop, so Kasi opens **up to 10 times faster**. You are writing code while they are still loading.
+
+**Lightning fast after that, too.** Kasi is a native Rust program with its own drawing code. It redraws only the parts of the window that changed, so typing stays instant even in a file with 60,000 lines.
+
+**A fraction of the memory.** Most editors support every language and carry the weight of all of them. Kasi knows two, so it stays small: **about 20 MB** for the editor in our tests. clangd, the engine behind the smart suggestions, usually adds 50 to 200 MB. It goes to sleep when you leave the editor, and light mode turns it off.
+
+**Completion that does the heavy lifting.** This is what Kasi cares about most:
+
+- Suggestions appear as you type, with the ones people really use at the top: `pb` gives `push_back`
+- The `#include` you forgot is added for you: `so` gives `std::sort` and adds `<algorithm>`
+- Parameter hints show what each function expects while you fill it in
+- Templates for `main`, `for`, `while`, `switch`, `struct` and `class`
+- Write the value first: `score.if` becomes `if (score) { }`, and `n.fori` becomes a counting loop
+
+**Simple.** One button saves, compiles and runs your program in the built-in terminal, where it can read what you type. Nothing to configure.
+
+**Made for learners.** Mistakes are underlined while you type. Click a compiler error to go to the line. When a program crashes, Kasi says why in plain words, such as "it used memory it does not own. Check pointers and array indexes".
+
+## What Kasi is not
+
+Kasi is for writing C and C++ and building it on your own computer. Nothing else, on purpose:
+
+- No plugins, extensions or marketplace
+- No AI
+- No accounts, telemetry or network access
+- No other languages: it shows and opens only `.c`, `.cpp` and `.txt` files, so your folders stay tidy
+
+## Install
+
+1. Open the latest green run under [Actions](../../actions) and download **Kasi-Setup** (you need to be signed in to GitHub).
+2. Unzip it and run `Kasi-Setup.exe`. It needs no administrator rights.
+3. Press the Windows key and type **Kasi**.
+
+If Windows says the publisher is unknown, choose **More info**, then **Run anyway**: the app is not code-signed. **Kasi-Portable** is the same app without an installer.
+
+You also need a C/C++ compiler. Kasi finds the MinGW that comes with Code::Blocks or CLion by itself; otherwise choose its folder in Settings.
 
 ## Keys
 
@@ -16,6 +51,7 @@ You also need a C/C++ compiler. The MinGW that comes with Code::Blocks or CLion 
 |---|---|
 | Run (save, compile, run) | F5 or F9 |
 | Stop | Shift+F5 |
+| New file | Ctrl+N |
 | All commands | Ctrl+Shift+P |
 | Terminal / Problems / Files | Ctrl+` / Ctrl+Shift+M / Ctrl+B |
 | Suggestions now | Ctrl+Space |
@@ -23,21 +59,28 @@ You also need a C/C++ compiler. The MinGW that comes with Code::Blocks or CLion 
 | Find / Replace / Go to line | Ctrl+F / Ctrl+H / Ctrl+G |
 | Comment / Duplicate / Delete line | Ctrl+/ / Ctrl+D / Ctrl+Shift+K |
 | Move line | Alt+Up, Alt+Down |
-| Settings | Ctrl+, |
+| Settings (10 themes, 8 fonts) | Ctrl+, |
 
 In the suggestion list, Enter inserts and Tab also replaces the rest of the word.
-After a dot, try `value.if`, `list.for`, `n.fori`, `x.printf` or `x.return`.
 
 ## How programs are compiled
 
-Fast (the default): `-O3 -march=native -Wall -Wextra`, C++17 or C17. On Windows AVX is switched off (`-mno-avx`), because GCC there can crash programs that use it. `-ffast-math` is not used, because it changes the results of floating-point sums. Debug uses `-O0 -g`.
+**Fast**, the default, uses `-O3 -march=native` with warnings on, as C17 or C++17. On Windows it adds `-mno-avx`, because GCC there can crash programs that use AVX. `-ffast-math` is left out because it changes the results of floating-point sums. **Debug** uses `-O0 -g`; click the button next to Run to switch.
 
-One file is compiled at a time; projects with several source files are not supported yet.
+One file is compiled at a time. Programs with several source files are not supported yet.
 
-## Where things are
+## Building Kasi
 
-`src/buffer.rs` text and undo, `src/syntax.rs` highlighting, `src/complete.rs` suggestions and ranking, `src/lsp.rs` clangd, `src/toolchain.rs` compiler, `src/term.rs` terminal, `src/app.rs` and `src/view.rs` the window, `src/theme.rs` themes and fonts. Settings and backups of unsaved work are in `%APPDATA%\Kasi`.
+Every push builds and tests it on Windows. To build it yourself, install [Rust](https://rustup.rs), Microsoft's C++ Build Tools and [Python](https://www.python.org), then run `build-windows.bat`. Run the tests with `cargo test`.
 
-Tests: `cargo test`.
+| File | What it does |
+|---|---|
+| `src/complete.rs` | Suggestions and their order |
+| `src/buffer.rs`, `src/syntax.rs` | Text, undo and highlighting |
+| `src/lsp.rs`, `src/toolchain.rs`, `src/term.rs` | clangd, the compiler and the terminal |
+| `src/raster.rs`, `src/window.rs` | Drawing and the window |
+| `src/app.rs`, `src/view.rs`, `src/ui.rs`, `src/theme.rs` | The interface |
 
-Kasi ships with clangd from the LLVM project (Apache 2.0 with LLVM exceptions) and fonts listed in `FONT-LICENSES.txt`.
+Settings, and backups of unsaved work, are kept in `%APPDATA%\Kasi`.
+
+Kasi ships with clangd from the LLVM project (Apache 2.0 with LLVM exceptions) and with fonts under the licences in `FONT-LICENSES.txt`.

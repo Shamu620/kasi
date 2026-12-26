@@ -434,3 +434,46 @@ fn undo_history_is_bounded() {
     assert!(n <= 10_000);
     assert!(b.dirty(), "history was cut, so this is not the saved text");
 }
+
+#[test]
+fn names_for_new_files() {
+    assert_eq!(store::with_ext("sum", "c"), "sum.c");
+    assert_eq!(store::with_ext(" sum.cpp ", "c"), "sum.cpp");
+    assert_eq!(store::with_ext("v1.2", "c"), "v1.2.c");
+    assert_eq!(store::with_ext("sum.", "txt"), "sum.txt");
+    assert!(store::name_problem(&store::with_ext("a.h", "c")).is_some(), "not a.h.c");
+    for bad in ["", "a/b.c", "..\\x.c", "CON.c", "com1.cpp", "a?.c", ".c", "a:b.c"] { assert!(store::name_problem(bad).is_some(), "{bad}") }
+    for ok in ["sum.c", "my file.cpp", "arrays_task3.c", "console.c", "é.txt", "v1.2.c"] { assert!(store::name_problem(ok).is_none(), "{ok}") }
+}
+#[test]
+fn leftover_databases_are_ignored() {
+    let d = std::env::temp_dir().join(format!("kasi-db-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("a.c");
+    let put = |file: &str, gcc: &str| std::fs::write(d.join("compile_commands.json"), serde_json::json!([{"directory": d.to_string_lossy(), "file": file, "arguments": [gcc, "a.c"]}]).to_string()).unwrap();
+    assert!(!toolchain::has_database(&f));
+    put("other.c", "gcc");
+    assert!(!toolchain::has_database(&f), "does not mention this file");
+    put("a.c", "gcc");
+    assert!(toolchain::has_database(&f));
+    put("a.c", d.join("gone").join("gcc").to_str().unwrap());
+    assert!(!toolchain::has_database(&f), "its compiler is gone");
+    std::fs::write(d.join("compile_commands.json"), "not json").unwrap();
+    assert!(!toolchain::has_database(&f));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn only_c_cpp_and_text() {
+    let d = std::env::temp_dir().join(format!("kasi-only-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("obj/Debug")).unwrap();
+    std::fs::create_dir_all(d.join("notes/deep")).unwrap();
+    std::fs::write(d.join("obj/Debug/a.o"), "").unwrap();
+    std::fs::write(d.join("notes/deep/n.TXT"), "").unwrap();
+    for (n, ok) in [("a.c", true), ("a.CPP", true), ("a.txt", true), ("a.h", false), ("a.exe", false), ("a", false), ("a.json", false), ("a.c.bak", false)] {
+        assert_eq!(store::allowed(std::path::Path::new(n)), ok, "{n}");
+    }
+    assert!(!store::worth_showing(&d.join("obj"), &mut 3000));
+    assert!(store::worth_showing(&d.join("notes"), &mut 3000));
+    std::fs::remove_dir_all(d).unwrap();
+}

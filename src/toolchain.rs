@@ -96,10 +96,25 @@ pub fn is_header(path: &Path) -> bool {
 pub fn flags(cpp: bool) -> Vec<String> {
     [if cpp { "-std=c++17" } else { "-std=c17" }, "-Wall", "-Wextra"].map(String::from).to_vec()
 }
-/// The project brings its own build settings; ours should stay out of the way.
+/// The project brings its own build settings for this file; ours should stay out of the way.
+/// A leftover compile_commands.json that does not mention the file (Code::Blocks writes them) does not count.
 pub fn has_database(path: &Path) -> bool {
+    let me = path.to_string_lossy().to_string();
     path.ancestors().skip(1).any(|d| {
-        d.join("compile_commands.json").is_file() || d.join("compile_flags.txt").is_file() || d.join("build/compile_commands.json").is_file()
+        d.join("compile_flags.txt").is_file()
+            || [d.join("compile_commands.json"), d.join("build").join("compile_commands.json")].iter().any(|f| {
+                let small = std::fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() < 32 << 20);
+                let list = || serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(f).ok()?).ok();
+                small
+                    && list().unwrap_or_default().iter().any(|e| {
+                        let file = Path::new(e["file"].as_str().unwrap_or(""));
+                        let full = if file.is_absolute() { file.to_path_buf() } else { Path::new(e["directory"].as_str().unwrap_or("")).join(file) };
+                        // Settings that name a compiler which is gone would break completion.
+                        let first = e["arguments"][0].as_str().or_else(|| e["command"].as_str().and_then(|c| if let Some(q) = c.strip_prefix('"') { q.split('"').next() } else { c.split(' ').next() }));
+                        let alive = first.is_none_or(|c| !Path::new(c).is_absolute() || Path::new(c).exists() || Path::new(&format!("{c}.exe")).exists());
+                        alive && crate::lsp::same_path(&full.to_string_lossy(), &me)
+                    })
+            })
     })
 }
 /// The command clangd should imagine this file is compiled with.
@@ -245,13 +260,20 @@ pub fn path_plus(first: Option<&Path>) -> std::ffi::OsString {
     }
     std::env::join_paths(d).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
-/// The system's own shell, by full path.
-pub fn shell() -> PathBuf {
+/// The shell for the terminal, by full path: PowerShell on Windows (the newer one if installed), with cmd as a last resort.
+pub fn shell() -> (PathBuf, &'static [&'static str]) {
     if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        Path::new(&root).join("System32").join("cmd.exe")
+        let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32");
+        let new = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("PowerShell").join("7").join("pwsh.exe"));
+        let old = sys.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        for p in new.into_iter().chain([old]) {
+            if p.is_file() {
+                return (p, &["-NoLogo"]);
+            }
+        }
+        (sys.join("cmd.exe"), &[])
     } else {
-        std::env::var_os("SHELL").map(PathBuf::from).filter(|p| p.is_file()).unwrap_or_else(|| "/bin/sh".into())
+        (std::env::var_os("SHELL").map(PathBuf::from).filter(|p| p.is_file()).unwrap_or_else(|| "/bin/sh".into()), &[])
     }
 }
 /// What an exit code means, for the ones beginners meet.

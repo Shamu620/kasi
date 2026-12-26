@@ -1,5 +1,5 @@
 //! Colour themes and fonts.
-use eframe::egui::{self, Color32};
+use egui::{self, Color32};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

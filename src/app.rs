@@ -8,7 +8,7 @@ use crate::theme::{self, Theme};
 use crate::term::{self, Term};
 use crate::toolchain::{self, Built, Mode, Toolchain};
 use crate::ui::{self, Icon, Tree};
-use eframe::egui::{self, Key, Modifiers, RichText};
+use egui::{self, Key, Modifiers, RichText};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,8 @@ pub struct Tab {
     lsp_path: PathBuf,
     pub uri: String,
     pub cpp: bool,
+    /// A .txt file: no suggestions, colours or checking.
+    pub plain: bool,
     latin1: bool,
     pub buf: Buffer,
     pub lx: Lexer,
@@ -96,6 +98,14 @@ enum Ask {
     Sig(u64),
     Hover(u64, usize),
     Goto,
+}
+/// The New file box.
+struct Making {
+    name: String,
+    kind: usize,
+    dir: Option<PathBuf>,
+    error: Option<String>,
+    fresh: bool,
 }
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
@@ -157,6 +167,9 @@ pub struct App {
     focus_term: bool,
     tree: Tree,
     palette: Option<(String, usize)>,
+    /// A list that opened this frame ignores the click that opened it.
+    palette_new: bool,
+    making: Option<Making>,
     modal: Option<Modal>,
     show_settings: bool,
     status: (String, Instant),
@@ -253,6 +266,8 @@ impl App {
             focus_term: false,
             tree: Tree::default(),
             palette: None,
+            palette_new: false,
+            making: None,
             modal: None,
             show_settings: false,
             status: (String::new(), Instant::now()),
@@ -276,7 +291,7 @@ impl App {
         app.tree.set(app.settings.folder.clone().filter(|d| d.is_dir()));
         app.start_clangd();
         for p in app.settings.open.clone() {
-            if p.is_file() {
+            if p.is_file() && store::allowed(&p) {
                 app.open(&p);
             }
         }
@@ -305,13 +320,12 @@ impl App {
         for b in &list {
             // Reopen the saved file, then put the unsaved text on top as one undoable change.
             match &b.path {
-                Some(p) if p.is_file() => {
-                    self.open(p);
-                }
+                // Never put recovered text into some other tab because its own file would not open.
+                Some(p) if p.is_file() && store::allowed(p) && self.open(p) => {}
                 _ => {
                     self.new_file(b.cpp);
                     let id = self.tabs[self.active].id;
-                    if let Some(p) = &b.path {
+                    if let Some(p) = b.path.as_ref().filter(|p| store::allowed(p) && !p.exists()) {
                         self.set_path(id, p.clone());
                     }
                 }
@@ -355,6 +369,7 @@ impl App {
             mtime: path.as_deref().and_then(mtime),
             path,
             uri: lsp::to_uri(&lsp_path.to_string_lossy()),
+            plain: store::is_text(&lsp_path),
             lsp_path,
             cpp,
             latin1,
@@ -384,6 +399,10 @@ impl App {
         if let Some(i) = self.tabs.iter().position(|t| t.path.as_ref().is_some_and(|p| lsp::same_path(&p.to_string_lossy(), &s))) {
             self.switch(i);
             return true;
+        }
+        if !store::allowed(path) {
+            self.modal = Some(Modal::Message(format!("{}, so {} was not opened.", store::ONLY, path.file_name().unwrap_or_default().to_string_lossy())));
+            return false;
         }
         match store::read_text(path) {
             Ok((text, latin1)) => {
@@ -437,6 +456,7 @@ impl App {
         self.lsp_close(i);
         let t = &mut self.tabs[i];
         t.cpp = toolchain::is_cpp(&p);
+        t.plain = store::is_text(&p);
         t.uri = lsp::to_uri(&p.to_string_lossy());
         t.lsp_path = p.clone();
         t.path = Some(p);
@@ -450,17 +470,20 @@ impl App {
             Some(p) => p,
             None => {
                 let mut d = rfd::FileDialog::new().set_title("Save as").set_file_name(self.tabs[i].name());
-                d = if self.tabs[i].cpp {
-                    d.add_filter("C++", &["cpp", "cc", "cxx", "hpp", "h"]).add_filter("C", &["c", "h"])
-                } else {
-                    d.add_filter("C", &["c", "h"]).add_filter("C++", &["cpp", "cc", "cxx", "hpp", "h"])
-                };
+                let order: [usize; 3] = if self.tabs[i].plain { [2, 0, 1] } else if self.tabs[i].cpp { [1, 0, 2] } else { [0, 1, 2] };
+                for k in order {
+                    d = d.add_filter(["C file", "C++ file", "Text file"][k], &[store::KINDS[k]]);
+                }
                 if let Some(dir) = self.tabs[i].path.as_ref().and_then(|p| p.parent()) {
                     d = d.set_directory(dir);
                 }
                 let Some(mut p) = d.save_file() else { return false };
                 if p.extension().is_none() {
-                    p.set_extension(if self.tabs[i].cpp { "cpp" } else { "c" });
+                    p.set_extension(store::KINDS[order[0]]);
+                }
+                if !store::allowed(&p) {
+                    self.modal = Some(Modal::Message(format!("{}. Nothing was saved yet; choose one of those.", store::ONLY)));
+                    return false;
                 }
                 if self.tabs.iter().any(|t| t.id != id && t.path.as_ref().is_some_and(|q| lsp::same_path(&q.to_string_lossy(), &p.to_string_lossy()))) {
                     self.modal = Some(Modal::Message("That file is already open in another tab.".into()));
@@ -494,8 +517,7 @@ impl App {
     fn open_dialog(&mut self) {
         let mut d = rfd::FileDialog::new()
             .set_title("Open")
-            .add_filter("C and C++", &["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "inl", "ipp"])
-            .add_filter("All files", &["*"]);
+            .add_filter("C, C++ and text", &store::KINDS);
         if let Some(p) = self.tabs.get(self.active).and_then(|t| t.path.as_ref()).and_then(|p| p.parent()) {
             d = d.set_directory(p);
         }
@@ -587,7 +609,7 @@ impl App {
     fn lsp_open(&mut self, i: usize) {
         let Some(l) = &mut self.lsp else { return };
         let t = &mut self.tabs[i];
-        if t.opened {
+        if t.opened || t.plain {
             return;
         }
         t.opened = true;
@@ -773,6 +795,10 @@ impl App {
                 let loc = if r.is_array() { &r[0] } else { r };
                 let to = loc["uri"].as_str().and_then(lsp::from_uri).zip(complete::range(&loc["range"]));
                 match to {
+                    Some((path, _)) if !store::allowed(Path::new(&path)) => {
+                        let n = Path::new(&path).file_name().unwrap_or_default().to_string_lossy().to_string();
+                        self.say(format!("Defined in the library header {n}"));
+                    }
                     Some((path, rg)) => {
                         let t = &self.tabs[self.active];
                         let from = (t.lsp_path.clone(), t.buf.sel.head);
@@ -831,7 +857,7 @@ impl App {
     pub fn update_popup(&mut self, typed: Option<char>, manual: bool) {
         let t = &mut self.tabs[self.active];
         let p = t.buf.sel.head;
-        if !t.buf.sel.is_empty() {
+        if !t.buf.sel.is_empty() || t.plain {
             self.popup = None;
             return;
         }
@@ -900,6 +926,9 @@ impl App {
     /// Send the questions gathered while handling this frame's input.
     pub fn ask(&mut self) {
         let i = self.active;
+        if !self.tabs[i].opened {
+            self.want_sig = false;
+        }
         let id = self.tabs[i].id;
         let head = self.tabs[i].buf.sel.head;
         if self.popup.as_ref().is_some_and(|p| p.want) {
@@ -924,7 +953,7 @@ impl App {
                 self.asks.insert(r, Ask::Sig(id));
             }
         }
-        if let Some(h) = self.hover.as_mut().filter(|h| !h.asked && h.since.elapsed() >= Duration::from_millis(450)) {
+        if let Some(h) = self.hover.as_mut().filter(|h| !h.asked && self.tabs[i].opened && h.since.elapsed() >= Duration::from_millis(450)) {
             h.asked = true;
             let pos = h.pos;
             let params = self.at(i, pos);
@@ -1021,6 +1050,9 @@ impl App {
     }
     pub fn goto_definition(&mut self) {
         let i = self.active;
+        if self.tabs[i].plain {
+            return;
+        }
         let params = self.at(i, self.tabs[i].buf.sel.head);
         match &mut self.lsp {
             Some(l) => {
@@ -1064,8 +1096,8 @@ impl App {
             ));
             return;
         };
-        if self.tabs[i].path.as_deref().is_some_and(toolchain::is_header) {
-            return self.say("This is a header. Switch to a .c or .cpp file to run");
+        if self.tabs[i].plain {
+            return self.say("This is a text file. Switch to a .c or .cpp file to run");
         }
         if (self.tabs[i].buf.dirty() || self.tabs[i].path.is_none()) && !self.save(i, false) {
             return;
@@ -1150,7 +1182,8 @@ impl App {
         // The compiler we found is on PATH here, so "g++ file.cpp" simply works.
         let path = toolchain::path_plus(self.tc.as_ref().and_then(|t| t.gcc.parent()));
         self.shell.clear();
-        if let Err(e) = self.shell.start(&toolchain::shell(), &[], &dir, &path, move || ctx.request_repaint()) {
+        let (exe, args) = toolchain::shell();
+        if let Err(e) = self.shell.start(&exe, args, &dir, &path, move || ctx.request_repaint()) {
             self.shell.print(&format!("Could not start a terminal: {}\r\n", term::crlf(&e)));
         }
     }
@@ -1165,11 +1198,127 @@ impl App {
         }
     }
 
+    // ---- new file ----
+    fn ask_new(&mut self, dir: Option<PathBuf>) {
+        self.close_popups();
+        let here = self.tabs[self.active].path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let dir = dir.or(self.tree.root.clone()).or(here).filter(|d| d.is_dir());
+        self.making = Some(Making { name: String::new(), kind: self.settings.kind.min(2), dir, error: None, fresh: true });
+    }
+    fn make_file(&mut self, dir: &Path, typed: &str, kind: usize) -> Result<(), String> {
+        let name = store::with_ext(typed, store::KINDS[kind]);
+        if let Some(p) = store::name_problem(&name) {
+            return Err(p.into());
+        }
+        let path = dir.join(&name);
+        // create_new never touches a file that already exists.
+        match std::fs::File::create_new(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(format!("{name} already exists here")),
+            Err(e) => return Err(format!("Could not create it: {e}")),
+        }
+        self.settings.kind = kind;
+        if self.tree.root.is_none() {
+            self.set_folder(dir.to_path_buf());
+        }
+        self.tree.reveal(&path);
+        self.tree.refresh();
+        self.open(&path);
+        let b = &mut self.tabs[self.active].buf;
+        b.move_to(b.len(), false);
+        self.say(format!("Created {name}"));
+        Ok(())
+    }
+    fn making_window(&mut self, ctx: &egui::Context) {
+        let Some(mut m) = self.making.take() else { return };
+        let th = self.theme;
+        let (mut create, mut close) = (false, false);
+        let r = egui::Modal::new(egui::Id::unique("making")).frame(card(th).fill(th.panel).shadow(shadow()).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new("New file").size(20.0));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (k, (b, name)) in [("C", "C file"), ("C+", "C++ file"), ("T", "Text file")].into_iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(128.0, 40.0), egui::Sense::click());
+                    let on = m.kind == k;
+                    let p = ui.painter();
+                    p.rect(r, 8.0, if on { th.sel } else { th.bg }, egui::Stroke::new(if on { 1.5 } else { 1.0 }, if on || resp.hovered() { th.accent } else { th.border }), egui::StrokeKind::Inside);
+                    let bc = [th.keyword, th.types, th.string][k];
+                    p.text(r.left_center() + egui::vec2(22.0, 0.0), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(14.0), bc);
+                    p.text(r.left_center() + egui::vec2(42.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), th.text);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        m.kind = k;
+                        // Keep a typed extension in step with the choice.
+                        if let Some((stem, e)) = m.name.clone().rsplit_once('.') {
+                            if store::KINDS.contains(&e) { m.name = format!("{stem}.{}", store::KINDS[k]) }
+                        }
+                        m.fresh = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            let hint = ["Name, for example sum", "Name, for example sum", "Name, for example notes"][m.kind];
+            let e = ui.add(egui::TextEdit::singleline(&mut m.name).hint_text(hint).font(egui::FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
+            if e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { create = true; e.request_focus() }
+            if std::mem::take(&mut m.fresh) { e.request_focus() }
+            if e.changed() {
+                m.error = None;
+                // Typing "sum.cpp" picks C++ by itself.
+                if let Some((_, x)) = m.name.rsplit_once('.') {
+                    if let Some(k) = store::KINDS.iter().position(|k| *k == x.to_ascii_lowercase()) { m.kind = k }
+                }
+            }
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let f = egui::FontId::proportional(13.0);
+                let place = match &m.dir {
+                    Some(d) if m.name.trim().is_empty() => format!("In {}", d.display()),
+                    Some(d) => d.join(store::with_ext(&m.name, store::KINDS[m.kind])).display().to_string(),
+                    None => "Choose a folder to put it in".into(),
+                };
+                let short = ui::fit(ui.painter(), &place, &f, 290.0);
+                ui.label(RichText::new(short).font(f).color(th.dim)).on_hover_text(place);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Change").on_hover_text("Choose another folder").clicked() {
+                        let mut d = rfd::FileDialog::new().set_title("Folder for the new file");
+                        if let Some(x) = &m.dir { d = d.set_directory(x) }
+                        if let Some(x) = d.pick_folder() { m.dir = Some(x); m.error = None }
+                    }
+                });
+            });
+            if let Some(e) = &m.error { ui.label(RichText::new(e).color(th.error)); }
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new("Create").color(th.bg)).fill(th.accent).min_size(egui::vec2(84.0, 30.0));
+                create |= ui.add_enabled(!m.name.trim().is_empty(), b).clicked();
+                close |= ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked();
+            });
+        });
+        if close || r.should_close() {
+            self.focus_editor = true;
+            return;
+        }
+        if create {
+            let Some(d) = m.dir.clone() else {
+                m.error = Some("Choose a folder first".into());
+                self.making = Some(m);
+                return;
+            };
+            match self.make_file(&d, &m.name, m.kind) {
+                Ok(()) => return self.focus_editor = true,
+                Err(e) => m.error = Some(e),
+            }
+        }
+        self.making = Some(m);
+    }
+
     // ---- commands ----
     fn exec(&mut self, c: Cmd) {
         match c {
-            Cmd::NewCpp => self.new_file(true),
-            Cmd::NewC => self.new_file(false),
+            Cmd::New => self.ask_new(None),
+            Cmd::ScratchCpp => self.new_file(true),
+            Cmd::ScratchC => self.new_file(false),
             Cmd::Open => self.open_dialog(),
             Cmd::OpenFolder => {
                 if let Some(d) = rfd::FileDialog::new().set_title("Open folder").pick_folder() { self.set_folder(d) }
@@ -1199,14 +1348,14 @@ impl App {
             Cmd::Problems => self.toggle_panel(Panel::Problems),
             Cmd::Sidebar => self.settings.sidebar = !self.settings.sidebar,
             Cmd::Settings => self.show_settings = !self.show_settings,
-            Cmd::Palette => { self.palette = Some(Default::default()); self.close_popups() }
+            Cmd::Palette => { self.palette = Some(Default::default()); self.palette_new = true; self.close_popups() }
             Cmd::Bigger => self.zoom(1.0),
             Cmd::Smaller => self.zoom(-1.0),
             Cmd::NextTheme => {
                 let k = theme::THEMES.iter().position(|t| t.name == self.theme.name).unwrap_or(0);
                 self.set_theme(&theme::THEMES[(k + 1) % theme::THEMES.len()]);
             }
-            Cmd::Comment => { self.tabs[self.active].buf.toggle_comment(); self.sync(self.active) }
+            Cmd::Comment => if !self.tabs[self.active].plain { self.tabs[self.active].buf.toggle_comment(); self.sync(self.active) }
         }
     }
     fn set_theme(&mut self, t: &'static Theme) {
@@ -1219,7 +1368,7 @@ impl App {
         let Some((mut q, mut sel)) = self.palette.take() else { return };
         let th = self.theme;
         let mut hits: Vec<(f32, Result<&(&str, &str, Cmd), PathBuf>)> = COMMANDS.iter().filter_map(|c| complete::fuzzy(&q, c.0).map(|f| (f.0, Ok(c)))).collect();
-        for p in &self.settings.files {
+        for p in self.settings.files.iter().filter(|p| store::allowed(p)) {
             let n = p.file_name().unwrap_or_default().to_string_lossy();
             if let Some(f) = complete::fuzzy(&q, &n).filter(|_| !q.is_empty()) { hits.push((f.0, Err(p.clone()))) }
         }
@@ -1256,7 +1405,7 @@ impl App {
                 if hits.is_empty() { ui.label(RichText::new("Nothing matches").color(th.dim)); }
             });
         });
-        if r.response.clicked_elsewhere() { close = true }
+        if !std::mem::take(&mut self.palette_new) && r.response.clicked_elsewhere() { close = true }
         if let Some(k) = run {
             self.focus_editor = true;
             match hits.into_iter().nth(k).map(|h| h.1) {
@@ -1291,13 +1440,13 @@ impl App {
             })
         };
         let none = Modifiers::NONE;
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.making.is_some() {
             return;
         }
         let alt = Modifiers::ALT;
         let mut run = None;
         for (m, k, c) in [
-            (ctrl, Key::N, Cmd::NewCpp), (shift, Key::N, Cmd::NewC), (ctrl, Key::O, Cmd::Open), (shift, Key::O, Cmd::OpenFolder),
+            (ctrl, Key::N, Cmd::New), (ctrl, Key::O, Cmd::Open), (shift, Key::O, Cmd::OpenFolder),
             (ctrl, Key::S, Cmd::Save), (shift, Key::S, Cmd::SaveAs), (ctrl, Key::W, Cmd::Close),
             (none, Key::F5, Cmd::Run), (none, Key::F9, Cmd::Run), (Modifiers::SHIFT, Key::F5, Cmd::Stop), (ctrl, Key::F9, Cmd::Build),
             (none, Key::F12, Cmd::Definition), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
@@ -1382,7 +1531,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             let b = |ui: &mut egui::Ui, i: Icon, on: bool, tip: &str, c: Cmd| if ui::icon_button(ui, i, on, th, tip).clicked() { cmd.set(Some(c)) };
             b(ui, Icon::Side, self.settings.sidebar, "Files (Ctrl+B)", Cmd::Sidebar);
-            b(ui, Icon::New, false, "New C++ file (Ctrl+N)\nNew C file: Ctrl+Shift+N", Cmd::NewCpp);
+            b(ui, Icon::New, false, "New file (Ctrl+N)", Cmd::New);
             b(ui, Icon::Open, false, "Open a file (Ctrl+O)\nOpen a folder: Ctrl+Shift+O", Cmd::Open);
             b(ui, Icon::Save, false, "Save (Ctrl+S)", Cmd::Save);
             ui.add_space(8.0);
@@ -1405,7 +1554,10 @@ impl App {
                     cmd.set(Some(Cmd::Mode));
                 }
                 ui.add_space(8.0);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.tab_strip(ui));
+                // Exactly the buttons' height, so tabs and buttons share one line.
+                let room = ui.available_rect_before_wrap();
+                let strip = egui::Rect::from_center_size(room.center(), egui::vec2(room.width(), 30.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| self.tab_strip(ui));
             });
         });
         if let Some(c) = cmd.get() { self.exec(c) }
@@ -1416,6 +1568,7 @@ impl App {
         let active = self.tabs[self.active].id;
         egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_height(30.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, t) in self.tabs.iter().enumerate() {
                     let on = i == self.active;
@@ -1460,14 +1613,16 @@ impl App {
         let mut cmd = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            ui.set_height(30.0);
             let name = self.tree.root.as_ref().map_or("Files".into(), |r| r.file_name().unwrap_or(r.as_os_str()).to_string_lossy().to_string());
             let f = egui::FontId::proportional(14.0);
-            let t = ui::fit(ui.painter(), &name, &f, ui.available_width() - 76.0);
+            let t = ui::fit(ui.painter(), &name, &f, ui.available_width() - 110.0);
             ui.add_space(8.0);
             ui.label(RichText::new(t).font(f).color(th.text)).on_hover_text(self.tree.root.as_ref().map_or(String::new(), |r| r.display().to_string()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui::icon_button(ui, Icon::Open, false, th, "Open folder (Ctrl+Shift+O)").clicked() { cmd = Some(Cmd::OpenFolder) }
                 if ui::icon_button(ui, Icon::Refresh, false, th, "Refresh").clicked() { self.tree.refresh() }
+                if ui::icon_button(ui, Icon::New, false, th, "New file in this folder (Ctrl+N)").clicked() { cmd = Some(Cmd::New) }
             });
         });
         ui.add_space(2.0);
@@ -1480,7 +1635,11 @@ impl App {
             });
         } else {
             let active = self.tabs[self.active].path.clone();
-            if let Some(p) = self.tree.show(ui, th, active.as_deref()) { self.open(&p); }
+            match self.tree.show(ui, th, active.as_deref()) {
+                Some(ui::Pick::Open(p)) => { self.open(&p); }
+                Some(ui::Pick::NewIn(d)) => self.ask_new(Some(d)),
+                None => {}
+            }
         }
         if let Some(c) = cmd { self.exec(c) }
     }
@@ -1510,10 +1669,10 @@ impl App {
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
             };
             for (i, n, k, c) in [(Icon::Open, "Open a file", "Ctrl+O", Cmd::Open), (Icon::Folder, "Open a folder", "Ctrl+Shift+O", Cmd::OpenFolder),
-                (Icon::New, "New C file", "Ctrl+Shift+N", Cmd::NewC), (Icon::Palette, "All commands", "Ctrl+Shift+P", Cmd::Palette)] {
+                (Icon::New, "New file", "Ctrl+N", Cmd::New), (Icon::Palette, "All commands", "Ctrl+Shift+P", Cmd::Palette)] {
                 if row(ui, i, n, k) { cmd = Some(c) }
             }
-            let recent: Vec<_> = self.settings.files.iter().filter(|p| !self.tabs.iter().any(|t| t.path.as_ref() == Some(p))).take(3).cloned().collect();
+            let recent: Vec<_> = self.settings.files.iter().filter(|p| store::allowed(p) && !self.tabs.iter().any(|t| t.path.as_ref() == Some(p))).take(3).cloned().collect();
             if !recent.is_empty() {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Recent").size(12.5).color(th.dim));
@@ -1567,6 +1726,7 @@ impl App {
         let errors = t.diags.iter().filter(|d| d.error).count();
         let warns = t.diags.len() - errors;
         let (server, sc) = match (&self.lsp, self.settings.clangd, &self.clangd) {
+            _ if t.plain => ("Plain text", th.dim),
             (Some(l), ..) if !l.ready => ("Starting clangd", th.warn),
             (Some(_), ..) if !t.parsed => ("Reading file", th.warn),
             (Some(_), ..) => ("Ready", th.string),
@@ -1576,7 +1736,7 @@ impl App {
             _ => ("clangd stopped", th.error),
         };
         let sel = t.buf.sel.end() - t.buf.sel.start();
-        let lang = if t.cpp { "C++17" } else { "C17" };
+        let lang = if t.plain { "Text" } else if t.cpp { "C++17" } else { "C17" };
         let eol = if t.buf.crlf { "CRLF" } else { "LF" };
         let mb = |x: &AtomicU64| x.load(Ordering::Relaxed) / (1 << 20);
         let (a, b) = (mb(&self.mem.0), mb(&self.mem.1));
@@ -1777,7 +1937,7 @@ impl App {
         }
         let Some(m) = self.modal.clone() else { return };
         let mut done = false;
-        let r = egui::Modal::new(egui::Id::unique("modal")).show(ctx, |ui| {
+        let r = egui::Modal::new(egui::Id::unique("modal")).frame(card(self.theme).fill(self.theme.panel).shadow(shadow()).inner_margin(egui::Margin::same(18))).show(ctx, |ui| {
             ui.set_max_width(440.0);
             match &m {
                 Modal::Message(t) => {
@@ -1840,7 +2000,7 @@ impl App {
         self.modal_open() || self.show_settings
     }
     pub fn modal_open(&self) -> bool {
-        self.modal.is_some() || self.goto.is_some() || self.palette.is_some()
+        self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some()
     }
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
@@ -1895,7 +2055,7 @@ pub fn shadow() -> egui::Shadow {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
-    NewCpp, NewC, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Definition, Back, Find, Replace, Line,
+    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Definition, Back, Find, Replace, Line,
     Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment,
 }
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -1911,8 +2071,9 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Find", "Ctrl+F", Cmd::Find),
     ("Replace", "Ctrl+H", Cmd::Replace),
     ("Comment or uncomment", "Ctrl+/", Cmd::Comment),
-    ("New C++ file", "Ctrl+N", Cmd::NewCpp),
-    ("New C file", "Ctrl+Shift+N", Cmd::NewC),
+    ("New file", "Ctrl+N", Cmd::New),
+    ("Quick C file without a name", "", Cmd::ScratchC),
+    ("Quick C++ file without a name", "", Cmd::ScratchCpp),
     ("Open file", "Ctrl+O", Cmd::Open),
     ("Open folder", "Ctrl+Shift+O", Cmd::OpenFolder),
     ("Save", "Ctrl+S", Cmd::Save),
@@ -1925,8 +2086,9 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Smaller text", "Ctrl+-", Cmd::Smaller),
 ];
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+impl App {
+    /// One frame of the whole interface.
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll();
         self.poll_build();
@@ -2001,6 +2163,7 @@ impl eframe::App for App {
         }
         self.modals(&ctx);
         self.palette_window(&ctx);
+        self.making_window(&ctx);
 
         let t = &self.tabs[self.active];
         let title = format!("{}{} - Kasi", if t.buf.dirty() { "• " } else { "" }, t.name());
@@ -2009,7 +2172,8 @@ impl eframe::App for App {
             self.title = title;
         }
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    /// Save what must survive and stop everything we started.
+    pub fn exit(&mut self) {
         self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         self.settings.active = self.active;
         // Everything was saved or knowingly discarded.

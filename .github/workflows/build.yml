@@ -8,7 +8,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup update stable && rustup default stable
       - run: python get-clangd.py dist/Kasi/clangd
       - name: Test (typing, completion, compiling, terminal)
@@ -23,13 +23,58 @@ jobs:
         run: |
           cp target/release/kasi.exe dist/Kasi/Kasi.exe
           cp README.md assets/FONT-LICENSES.txt dist/Kasi/
-      - uses: actions/upload-artifact@v4
+      - name: Open the real window and measure it
+        shell: pwsh
+        run: |
+          Set-Content hello.cpp "#include <vector>`nint main() {`n    std::vector<int> v;`n}`n"
+          $p = Start-Process dist/Kasi/Kasi.exe -ArgumentList "`"$PWD\hello.cpp`"" -PassThru
+          Start-Sleep 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "Kasi closed by itself with code $($p.ExitCode)" }
+          "Title: $($p.MainWindowTitle)"
+          "Memory: {0:N0} MB" -f ($p.WorkingSet64 / 1MB)
+          if ($p.MainWindowTitle -notlike "*Kasi*") { throw "The window did not appear" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size)
+          $i.Save("$PWD\window.png")
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "Kasi did not close when asked" }
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          function Find-Iscc { Get-ChildItem "C:\Program Files (x86)\Inno Setup*\ISCC.exe", "C:\Program Files\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          if (-not (Find-Iscc)) { choco install innosetup -y --no-progress }
+          & (Find-Iscc).FullName installer\kasi.iss
+          if ($LASTEXITCODE) { throw "The installer could not be made" }
+      - name: Install, check the Start menu, uninstall
+        shell: pwsh
+        run: |
+          Start-Process dist\Kasi-Setup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER" -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Kasi\Kasi.exe"
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Kasi.lnk"
+          foreach ($f in $exe, $link, "$env:LOCALAPPDATA\Programs\Kasi\clangd\bin\clangd.exe") { if (-not (Test-Path $f)) { throw "Missing after installing: $f" } }
+          Start-Process "$env:LOCALAPPDATA\Programs\Kasi\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          Start-Sleep 3
+          foreach ($f in $exe, $link) { if (Test-Path $f) { throw "Left behind after uninstalling: $f" } }
+      - uses: actions/upload-artifact@v6
         with:
-          name: Kasi-Windows
-          path: dist
+          name: Kasi-Setup
+          path: dist/Kasi-Setup.exe
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kasi-Portable
+          path: dist/Kasi*/
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: window-screenshot
+          path: window.png
+          if-no-files-found: ignore
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Check every library against the public list of known security problems
         run: cargo install cargo-audit --locked && cargo audit

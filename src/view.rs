@@ -4,7 +4,7 @@ use crate::buffer::{Buffer, TAB, is_word};
 use crate::complete::{Kind, Source};
 use crate::syntax::{Span, Tok};
 use crate::theme::Theme;
-use eframe::egui::{self, Align2, Color32, Event, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, text::LayoutJob, vec2};
+use egui::{self, Align2, Color32, Event, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, text::LayoutJob, vec2};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -187,7 +187,7 @@ impl App {
                     }
                     let t = &mut self.tabs[i];
                     let p = t.buf.sel.start();
-                    let code = !matches!(t.lx.context(&t.buf, p, t.cpp), Tok::Str | Tok::Comment);
+                    let code = !t.plain && !matches!(t.lx.context(&t.buf, p, t.cpp), Tok::Str | Tok::Comment);
                     t.buf.type_text(&s, code);
                     self.edited();
                     let c = s.chars().last();
@@ -269,7 +269,7 @@ impl App {
                     b.end(false);
                 }
                 let p = b.sel.start();
-                let code = !matches!(t.lx.context(b, p, t.cpp), Tok::Str | Tok::Comment);
+                let code = !t.plain && !matches!(t.lx.context(b, p, t.cpp), Tok::Str | Tok::Comment);
                 b.newline(code)
             }
             Key::Backspace => { b.backspace(ctrl); keep = true }
@@ -313,7 +313,7 @@ impl App {
             Key::D if ctrl => b.duplicate(),
             Key::K if ctrl && shift => b.delete_line(),
             Key::L if ctrl => { let l = b.line_of(b.sel.head); b.select_line(l) }
-            Key::Slash if ctrl => b.toggle_comment(),
+            Key::Slash if ctrl && !t.plain => b.toggle_comment(),
             _ => return,
         }
         if self.tabs[i].buf.version != v {
@@ -447,7 +447,7 @@ impl App {
             p.rect_filled(Rect::from_min_size(pos2(rect.left() + 4.0, g.y(caret_line)), vec2(rect.width() - 8.0, g.lh)), 5.0, th.line);
         }
         let t = &mut self.tabs[i];
-        let pair = if sel.is_empty() { t.lx.matching(&t.buf, head, t.cpp) } else { None };
+        let pair = if sel.is_empty() && !t.plain { t.lx.matching(&t.buf, head, t.cpp) } else { None };
         let b = &t.buf;
         // A highlighted range of text, across as many visible lines as it covers.
         let mark = |a: usize, z: usize, c: Color32, tail: bool| {
@@ -496,7 +496,7 @@ impl App {
                 let x = (g.text.left() + k as f32 * g.cw - g.scroll.x).round() + 0.5;
                 inner.vline(x, y..=y + g.lh, Stroke::new(1.0, th.border.gamma_multiply(0.7)));
             }
-            let spans = t.lx.line(b, l, t.cpp);
+            let spans = if t.plain { vec![] } else { t.lx.line(b, l, t.cpp) };
             let long = text.len() > LONG;
             let from = if long { (g.scroll.x / g.cw) as usize } else { 0 };
             let cols = if long { from..from + (g.text.width() / g.cw) as usize + 2 } else { 0..usize::MAX };

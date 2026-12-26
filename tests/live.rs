@@ -77,7 +77,7 @@ fn run(name: &str, file: &str, src: &str, input: &str, mode: Mode) -> Option<(St
     assert!(b.ok, "{}", b.output);
     let mut t = Term::default();
     t.start(&b.exe, &[], &d, &toolchain::path_with(&tc), || {}).unwrap();
-    let ctx = eframe::egui::Context::default();
+    let ctx = egui::Context::default();
     let t0 = Instant::now();
     let mut sent = input.is_empty();
     let exit = loop {
@@ -137,5 +137,31 @@ fn build_errors_are_found() {
     let mut t = Term::default();
     t.print(&crlf(&b.output));
     assert!(t.text().contains("undeclared"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn the_shell_answers() {
+    let (exe, args) = toolchain::shell();
+    if cfg!(windows) {
+        assert!(exe.to_string_lossy().to_lowercase().contains("powershell"), "{}", exe.display());
+    }
+    let d = dir("shell");
+    let mut t = Term::default();
+    t.start(&exe, args, &d, &toolchain::path_plus(None), || {}).unwrap();
+    let ctx = egui::Context::default();
+    let t0 = Instant::now();
+    let mut sent = false;
+    while !t.text().contains("answer 42") {
+        assert!(t.poll(&ctx).is_none(), "the shell closed: {:?}", t.text());
+        assert!(t0.elapsed() < Duration::from_secs(60), "no answer: {:?}", t.text());
+        if !sent && !t.text().trim().is_empty() {
+            // Means the same in PowerShell and in sh.
+            t.send(b"echo \"answer $((6*7))\"\r");
+            sent = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.stop();
     let _ = std::fs::remove_dir_all(d);
 }

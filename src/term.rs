@@ -1,6 +1,6 @@
 //! An embedded terminal: runs a program or shell in a real pseudo-terminal and draws its screen.
 use crate::theme::Theme;
-use eframe::egui::{self, Color32, Event, FontId, Id, Key, Rect, Sense, Stroke, pos2, text::LayoutJob, vec2};
+use egui::{self, Color32, Event, FontId, Id, Key, Rect, Sense, Stroke, pos2, text::LayoutJob, vec2};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::Path;
