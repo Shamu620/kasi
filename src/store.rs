@@ -54,6 +54,16 @@ impl Settings {
     }
 }
 
+/// Move a file to the Recycle Bin. Slow at times, so call it from a thread.
+pub fn recycle(path: &Path) -> Result<(), String> {
+    // A folder can hold files that Kasi does not show, so never one of those.
+    if std::fs::symlink_metadata(path).map_err(|e| e.to_string())?.is_dir() {
+        return Err("it is a folder".into());
+    }
+    trash::delete(path).map_err(|e| e.to_string())?;
+    // The user can say no when Windows asks about a file too big for the bin.
+    if path.symlink_metadata().is_ok() { Err("it is still there".into()) } else { Ok(()) }
+}
 /// Write to a temporary file first, then swap it in, so a crash mid-save cannot destroy the original.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Follow links, so saving through one does not replace it.

@@ -61,7 +61,7 @@ It follows each path through a function, early returns included, and stays silen
 
 ![A messy C program before and after formatting](assets/screens/format.png)
 
-**Easy to find your way around.** Pick C, C++ or text when you make a file, search every command with Ctrl+Shift+P, or right-click for the common ones.
+**Easy to find your way around.** Pick C, C++ or text when you make a file, right-click one in the list to delete it (it goes to the Recycle Bin), search every command with Ctrl+Shift+P, or right-click for the common ones.
 
 ![The New file box, the right-click menu and the list of commands](assets/screens/tools.png)
 

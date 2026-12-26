@@ -138,6 +138,7 @@ pub enum Pick {
     Open(PathBuf),
     /// "New file" was chosen for this folder.
     NewIn(PathBuf),
+    Delete(PathBuf),
 }
 /// The files of one folder, read only when a level is opened.
 #[derive(Default)]
@@ -227,6 +228,10 @@ impl Tree {
                 resp.context_menu(|ui| {
                     if ui.button("New file here").clicked() {
                         pick = Some(Pick::NewIn(place));
+                        ui.close();
+                    }
+                    if !*dir && ui.button("Delete").clicked() {
+                        pick = Some(Pick::Delete(path.clone()));
                         ui.close();
                     }
                 });

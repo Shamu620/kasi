@@ -203,3 +203,17 @@ fn critical_mistakes_are_found_when_building() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Deleting goes through the system's own Recycle Bin, and never takes a folder.
+#[test]
+fn deleted_files_go_to_the_recycle_bin() {
+    let d = dir("bin");
+    let (f, keep) = (d.join("old é work.c"), d.join("keep.c"));
+    std::fs::write(&f, "int x;\n").unwrap();
+    std::fs::write(&keep, "int y;\n").unwrap();
+    kasi::store::recycle(&f).unwrap();
+    assert!(!f.exists() && keep.exists());
+    assert!(kasi::store::recycle(&f).is_err());
+    assert!(kasi::store::recycle(&d).is_err() && keep.exists());
+    let _ = std::fs::remove_dir_all(d);
+}

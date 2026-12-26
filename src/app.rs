@@ -166,6 +166,7 @@ enum Modal {
     CloseTab(u64),
     Quit,
     Changed(u64),
+    Delete(PathBuf),
     /// The program is built, but has mistakes worth stopping for: where, what, and what to start.
     Critical(u64, Arc<Vec<(checks::Critical, String)>>, PathBuf),
     Message(String),
@@ -211,6 +212,8 @@ pub struct App {
     panel: Panel,
     problems: Vec<toolchain::Problem>,
     building: Option<(Receiver<Built>, bool, u64)>,
+    /// A file on its way to the Recycle Bin.
+    deleting: Option<(Receiver<Result<(), String>>, PathBuf)>,
     run: Term,
     shell: Term,
     focus_term: bool,
@@ -328,6 +331,7 @@ impl App {
             panel: Panel::Closed,
             problems: vec![],
             building: None,
+            deleting: None,
             run: Term::default(),
             shell: Term::default(),
             focus_term: false,
@@ -644,6 +648,39 @@ impl App {
             self.new_file(true);
         }
         self.focus_editor = true;
+    }
+    fn delete(&mut self, path: PathBuf) {
+        if self.deleting.is_some() {
+            return self.say("Still deleting the last file");
+        }
+        let (tx, rx) = channel();
+        let (p, ctx) = (path.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(store::recycle(&p));
+            ctx.request_repaint();
+        });
+        self.deleting = Some((rx, path));
+    }
+    fn poll_delete(&mut self) {
+        let Some((rx, path)) = &self.deleting else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("something went wrong".into()),
+        };
+        let path = path.clone();
+        self.deleting = None;
+        self.tree.refresh();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        match r {
+            Ok(()) => {
+                // Its tab closes only now, so a failed delete loses nothing.
+                let same = |t: &Tab| t.path.as_ref().is_some_and(|p| lsp::same_path(&p.to_string_lossy(), &path.to_string_lossy()));
+                if let Some(i) = self.tabs.iter().position(same) { self.drop_tab(i) }
+                self.say(format!("Moved {name} to the Recycle Bin"));
+            }
+            Err(e) => self.modal = Some(Modal::Message(format!("Could not delete {name}: {e}"))),
+        }
     }
     /// Another program may have changed files while we were in the background.
     fn check_disk(&mut self) {
@@ -2038,6 +2075,7 @@ impl App {
             match self.tree.show(ui, th, active.as_deref()) {
                 Some(ui::Pick::Open(p)) => { self.open(&p); }
                 Some(ui::Pick::NewIn(d)) => self.ask_new(Some(d)),
+                Some(ui::Pick::Delete(p)) => { self.close_popups(); self.modal = Some(Modal::Delete(p)) }
                 None => {}
             }
         }
@@ -2453,6 +2491,16 @@ impl App {
                         if ui.button("Cancel").clicked() { done = true }
                     });
                 }
+                Modal::Delete(p) => {
+                    let unsaved = self.tabs.iter().any(|t| t.buf.dirty() && t.path.as_ref().is_some_and(|q| lsp::same_path(&q.to_string_lossy(), &p.to_string_lossy())));
+                    ui.label(format!("Move {} to the Recycle Bin?", p.file_name().unwrap_or_default().to_string_lossy()));
+                    if unsaved { ui.label(RichText::new("It is open with unsaved changes, and those will be lost.").color(self.theme.error)); }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() { done = true; self.delete(p.clone()) }
+                        if ui.button("Cancel").clicked() { done = true }
+                    });
+                }
                 Modal::Changed(id) => {
                     let Some(i) = self.tab_by(*id) else { done = true; return };
                     ui.label(format!("{} was changed by another program, and you have unsaved changes here.", self.tabs[i].name()));
@@ -2577,6 +2625,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll();
         self.poll_build();
+        self.poll_delete();
         let a = self.active;
         self.tabs[a].check();
         self.backups();
