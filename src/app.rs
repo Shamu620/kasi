@@ -1,4 +1,5 @@
 //! The program: open files, clangd, menus, panels and dialogs. The text area itself is in `view`.
+use crate::checks;
 use crate::buffer::{Buffer, Change, Sel};
 use crate::complete::{self, Item, Place, Ranked};
 use crate::lsp::{self, Lsp, Msg};
@@ -23,6 +24,12 @@ pub struct Diag {
     pub end: usize,
     pub error: bool,
     pub text: String,
+    /// It compiles, but can crash, leak or lose data.
+    pub critical: bool,
+    /// Why it matters and what to do.
+    pub help: String,
+    /// The name it is about, for the ones Kasi finds itself.
+    about: Option<(checks::Kind, String)>,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Reveal {
@@ -43,6 +50,10 @@ pub struct Tab {
     pub buf: Buffer,
     pub lx: Lexer,
     pub diags: Vec<Diag>,
+    /// Critical mistakes found by Kasi or by the last build.
+    own: Vec<Diag>,
+    /// The versions of the text last checked in full, and last checked for mistakes that are gone.
+    checked: (Option<i32>, i32),
     /// clangd has fully read this file at least once.
     parsed: bool,
     pub scroll: egui::Vec2,
@@ -60,6 +71,39 @@ impl Tab {
             Some(p) => p.file_name().unwrap_or_default().to_string_lossy().to_string(),
             None => self.lsp_path.file_name().unwrap_or_default().to_string_lossy().to_string(),
         }
+    }
+    /// Everything to underline or list, the critical ones first, each said once.
+    pub fn problems(&self) -> impl Iterator<Item = &Diag> {
+        let line = |d: &Diag| self.buf.line_of(d.start);
+        self.own.iter().chain(self.diags.iter().filter(move |d| !(d.critical && self.own.iter().any(|o| o.start == d.start || (o.text == d.text && line(o) == line(d))))))
+    }
+    fn mark(&mut self, list: Vec<checks::Critical>) {
+        self.own = list
+            .into_iter()
+            .filter(|c| c.line < self.buf.lines())
+            .map(|c| Diag { start: self.buf.pos(c.line, c.cols.0), end: self.buf.pos(c.line, c.cols.1), error: false, text: c.title, critical: true, help: c.help, about: Some((c.kind, c.var)) })
+            .collect();
+    }
+    /// Look for critical mistakes: new ones once typing pauses, but fixed ones disappear at once.
+    fn check(&mut self) {
+        const BIG: usize = 400_000;
+        let v = self.buf.version;
+        if self.plain || self.checked.0 == Some(v) || self.buf.len() > BIG {
+            return;
+        }
+        let full = self.checked.0.is_none() || self.changed_at.elapsed() >= Duration::from_millis(1500);
+        if !full && (self.own.is_empty() || self.checked.1 == v) {
+            return;
+        }
+        self.checked.1 = v;
+        if full {
+            self.checked.0 = Some(v);
+        }
+        let Some(mut found) = checks::look(&self.buf.text(), self.cpp) else { return };
+        if !full {
+            found.retain(|c| self.own.iter().any(|o| o.about.as_ref().is_some_and(|a| (a.0, &a.1) == (c.kind, &c.var))));
+        }
+        self.mark(found);
     }
 }
 
@@ -122,6 +166,8 @@ enum Modal {
     CloseTab(u64),
     Quit,
     Changed(u64),
+    /// The program is built, but has mistakes worth stopping for: where, what, and what to start.
+    Critical(u64, Arc<Vec<(checks::Critical, String)>>, PathBuf),
     Message(String),
 }
 #[derive(Default)]
@@ -164,7 +210,7 @@ pub struct App {
     recent: Vec<String>,
     panel: Panel,
     problems: Vec<toolchain::Problem>,
-    building: Option<(Receiver<Built>, bool)>,
+    building: Option<(Receiver<Built>, bool, u64)>,
     run: Term,
     shell: Term,
     focus_term: bool,
@@ -408,6 +454,8 @@ impl App {
             buf: Buffer::new(text),
             lx: Lexer::default(),
             diags: vec![],
+            own: vec![],
+            checked: (None, 0),
             parsed: false,
             scroll: egui::Vec2::ZERO,
             reveal: Reveal::No,
@@ -711,7 +759,8 @@ impl App {
         for c in &ch {
             t.lx.invalidate(c.start_lc.0);
             t.diags.retain(|d| !(d.start >= c.start && d.end <= c.old_end && c.old_end > c.start && d.end > d.start));
-            for d in &mut t.diags {
+            t.own.retain(|d| d.about.as_ref().is_none_or(|a| a.0 != checks::Kind::Compiler));
+            for d in t.diags.iter_mut().chain(&mut t.own) {
                 (d.start, d.end) = (c.map(d.start, true), c.map(d.end, false));
                 d.end = d.end.max(d.start);
             }
@@ -1029,7 +1078,13 @@ impl App {
                 let text = d.message.split("\n\n").next().unwrap_or("");
                 // clangd advertises fixes that Kasi has no button for.
                 let text = text.replace(" (fix available)", "").replace(" (fixes available)", "");
-                Diag { start: a, end: b.max(a), error: d.severity.unwrap_or(1) == 1, text }
+                let error = d.severity.unwrap_or(1) == 1;
+                let flag = d.code.as_str().unwrap_or("").trim_start_matches("-W");
+                let ok = checks::allowed(&t.buf.line_text(d.range.start.line));
+                match checks::explain(flag, &text).filter(|_| !error && !ok) {
+                    Some((title, help)) => Diag { start: a, end: b.max(a), error, text: title.into(), critical: true, help: format!("{help}\nCompiler: {text}"), about: None },
+                    None => Diag { start: a, end: b.max(a), error, text, critical: false, help: String::new(), about: None },
+                }
             })
             .collect();
         t.diags.sort_by_key(|d| d.start);
@@ -1338,7 +1393,7 @@ impl App {
             let _ = tx.send(toolchain::build(&path, &tc, cpp, mode));
             ctx.request_repaint();
         });
-        self.building = Some((rx, run));
+        self.building = Some((rx, run, self.tabs[i].id));
     }
     fn poll_build(&mut self) {
         let ctx = self.ctx.clone();
@@ -1370,9 +1425,9 @@ impl App {
                 self.focus_editor = true;
             }
         }
-        let Some((rx, run)) = &self.building else { return };
+        let Some((rx, run, id)) = &self.building else { return };
         let Ok(b) = rx.try_recv() else { return };
-        let run = *run;
+        let (run, id) = (*run, *id);
         self.building = None;
         self.tree.refresh();
         self.run.print(&term::crlf(&b.output));
@@ -1388,11 +1443,41 @@ impl App {
         let w = if warnings > 0 { format!(", {}", plural(warnings, "warning")) } else { String::new() };
         self.run.print(&format!("\x1b[2mBuilt in {:.2} s{w}\x1b[0m\r\n\r\n", b.ms as f64 / 1000.0));
         self.say(format!("Built{w}"));
-        if run {
+        if b.critical.is_empty() {
+            if run { self.start_program(&b.exe) }
+            return;
+        }
+        let n = plural(b.critical.len(), "critical mistake");
+        self.say(format!("Built, with {n}"));
+        self.run.print(&format!("\x1b[1;31m{n} in this program:\x1b[0m\r\n"));
+        for c in &b.critical {
+            self.run.print(&format!("\x1b[31m  line {}: {}\x1b[0m\r\n", c.line + 1, c.title));
+        }
+        self.run.print("\r\n");
+        let mut code = vec![];
+        if let Some(i) = self.tab_by(id) {
+            let t = &mut self.tabs[i];
+            code = b.critical.iter().map(|c| if c.line < t.buf.lines() { t.buf.line_text(c.line).trim().to_string() } else { String::new() }).collect();
+            // Typed on since: the lines may have moved, and a new check is on its way.
+            if !t.buf.dirty() { t.mark(b.critical.clone()) }
+        }
+        code.resize(b.critical.len(), String::new());
+        if !run {
+            self.panel = Panel::Problems;
+        } else if !self.settings.guard {
+            self.start_program(&b.exe);
+        } else if self.modal.is_none() {
+            self.close_popups();
+            self.modal = Some(Modal::Critical(id, Arc::new(b.critical.into_iter().zip(code).collect()), b.exe));
+        }
+    }
+    fn start_program(&mut self, exe: &Path) {
+        {
+            let ctx = self.ctx.clone();
             let wake = move || ctx.request_repaint();
             let path = self.tc.as_ref().map(toolchain::path_with).unwrap_or_default();
-            let dir = b.exe.parent().unwrap_or(Path::new(".")).to_path_buf();
-            match self.run.start(&b.exe, &[], &dir, &path, wake) {
+            let dir = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+            match self.run.start(exe, &[], &dir, &path, wake) {
                 Ok(()) => self.focus_term = true,
                 Err(e) => self.run.print(&format!("\x1b[31mCould not start it: {}\x1b[0m\r\n", term::crlf(&e))),
             }
@@ -2062,8 +2147,10 @@ impl App {
         let t = &self.tabs[self.active];
         let (l, _) = t.buf.lc(t.buf.sel.head);
         let col = t.buf.visual_col(t.buf.sel.head);
-        let errors = t.diags.iter().filter(|d| d.error).count();
-        let warns = t.diags.len() - errors;
+        let (mut errors, mut warns, mut crit) = (0, 0, 0);
+        for d in t.problems() {
+            *(if d.critical { &mut crit } else if d.error { &mut errors } else { &mut warns }) += 1;
+        }
         let (server, sc) = match (&self.lsp, self.settings.clangd, &self.clangd) {
             _ if t.plain => ("Plain text", th.dim),
             (Some(l), ..) if !l.ready => ("Starting clangd", th.warn),
@@ -2084,10 +2171,11 @@ impl App {
             ui.set_height(20.0);
             ui.add_space(4.0);
             let text = match (errors, warns) {
+                _ if crit > 0 => format!("{crit} critical{}", if errors + warns > 0 { format!(", {errors} error{}, {warns} warning{}", if errors == 1 { "" } else { "s" }, if warns == 1 { "" } else { "s" }) } else { String::new() }),
                 (0, 0) => "No problems".into(),
                 _ => format!("{errors} error{}, {warns} warning{}", if errors == 1 { "" } else { "s" }, if warns == 1 { "" } else { "s" }),
             };
-            let c = if errors > 0 { th.error } else if warns > 0 { th.warn } else { th.dim };
+            let c = if errors + crit > 0 { th.error } else if warns > 0 { th.warn } else { th.dim };
             if ui.add(egui::Label::new(RichText::new(text).color(c).size(12.5)).selectable(false).sense(egui::Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show problems (Ctrl+Shift+M)").clicked() {
                 self.toggle_panel(Panel::Problems);
@@ -2120,7 +2208,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add_space(4.0);
-            let n = self.tabs[self.active].diags.len();
+            let n = self.tabs[self.active].problems().count();
             for (p, name) in [(Panel::Run, "Run".to_string()), (Panel::Shell, "Terminal".into()), (Panel::Problems, if n > 0 { format!("Problems  {n}") } else { "Problems".into() })] {
                 let on = self.panel == p;
                 let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), if on { th.text } else { th.dim });
@@ -2162,24 +2250,25 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let t = &self.tabs[self.active];
-                    let mut rows: Vec<(bool, Option<String>, usize, usize, &str)> = t.diags.iter().map(|d| { let (l, c) = t.buf.lc(d.start); (d.error, None, l, c, d.text.as_str()) }).collect();
+                    let mut rows: Vec<(u8, Option<String>, usize, usize, &str, &str)> = t.problems().map(|d| { let (l, c) = t.buf.lc(d.start); (if d.critical { 0 } else if d.error { 1 } else { 2 }, None, l, c, d.text.as_str(), d.help.as_str()) }).collect();
                     if self.lsp.is_none() {
                         // Without clangd, the last build is what we know.
-                        rows.extend(self.problems.iter().map(|p| (p.error, Some(p.file.clone()), p.line.max(1) - 1, p.col.saturating_sub(1), p.text.as_str())));
+                        rows.extend(self.problems.iter().filter(|p| p.error || checks::from_compiler(0, 0, &p.text).is_none()).map(|p| (if p.error { 1 } else { 2 }, Some(p.file.clone()), p.line.max(1) - 1, p.col.saturating_sub(1), p.text.as_str(), "")));
                     }
                     if rows.is_empty() {
                         ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new("No problems found in this file.").color(th.dim)) });
                     }
-                    rows.sort_by_key(|r| (!r.0, r.2));
-                    for (error, file, l, c, text) in rows {
+                    rows.sort_by_key(|r| (r.0, r.2));
+                    for (rank, file, l, c, text, help) in rows {
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
                         let p = ui.painter();
-                        if resp.hovered() { p.rect_filled(r.shrink2(egui::vec2(6.0, 0.0)), 6.0, th.line); }
-                        ui::icon(p, Icon::Problems, r.left_center() + egui::vec2(20.0, 0.0), 13.0, if error { th.error } else { th.warn });
+                        if rank == 0 || resp.hovered() { p.rect_filled(r.shrink2(egui::vec2(6.0, 1.0)), 6.0, if rank == 0 { th.error.gamma_multiply(if resp.hovered() { 0.26 } else { 0.15 }) } else { th.line }); }
+                        ui::icon(p, Icon::Problems, r.left_center() + egui::vec2(20.0, 0.0), 13.0, if rank < 2 { th.error } else { th.warn });
                         let f = egui::FontId::proportional(13.0);
                         p.text(r.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, ui::fit(p, text.lines().next().unwrap_or(""), &f, r.width() - 130.0), f.clone(), th.text);
                         p.text(r.right_center() - egui::vec2(16.0, 0.0), egui::Align2::RIGHT_CENTER, format!("line {}", l + 1), f, th.dim);
-                        if resp.on_hover_text(text).clicked() { to = Some((file, l, c)) }
+                        let tip = if help.is_empty() { text.to_string() } else { format!("{text}\n{help}") };
+                        if resp.on_hover_text(tip).clicked() { to = Some((file, l, c)) }
                     }
                 });
             }
@@ -2230,6 +2319,7 @@ impl App {
                 ui.selectable_value(&mut self.settings.debug, false, "Fast (-O3)").on_hover_text("Every optimization, tuned for this computer");
                 ui.selectable_value(&mut self.settings.debug, true, "Debug").on_hover_text("No optimization, easier to debug");
             });
+            ui.checkbox(&mut self.settings.guard, "Stop me before I run a program with a critical mistake").on_hover_text("Such as a file that is never closed, memory that is never freed, or an array used past its end");
             ui.label(match &self.tc { Some(t) => t.gxx.display().to_string(), None => "None found".into() });
             ui.horizontal(|ui| {
                 if ui.button("Choose folder").on_hover_text("The folder that holds g++, such as CodeBlocks\\MinGW").clicked() {
@@ -2280,6 +2370,7 @@ impl App {
         let Some(m) = self.modal.clone() else { return };
         let mut done = false;
         let mut recheck = false;
+        let mut start = None;
         let r = egui::Modal::new(egui::Id::unique("modal")).frame(card(self.theme).fill(self.theme.panel).shadow(shadow()).inner_margin(egui::Margin::same(18))).show(ctx, |ui| {
             ui.set_max_width(440.0);
             match &m {
@@ -2287,6 +2378,52 @@ impl App {
                     ui.label(t);
                     ui.add_space(8.0);
                     done = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                }
+                Modal::Critical(id, list, exe) => {
+                    let th = self.theme;
+                    ui.set_width(540.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 15.0, th.error);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(20.0), th.panel);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(if list.len() == 1 { "Stop: 1 critical mistake".into() } else { format!("Stop: {} critical mistakes", list.len()) }).size(18.0).color(th.error));
+                            ui.label(RichText::new("It compiles, but it can crash, lose data or waste memory. It has not run yet.").color(th.dim));
+                        });
+                    });
+                    ui.add_space(8.0);
+                    let mut go = None;
+                    egui::ScrollArea::vertical().max_height(330.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for (c, code) in list.iter() {
+                            let f = egui::Frame::new().fill(th.error.gamma_multiply(0.10)).stroke(egui::Stroke::new(1.0, th.error.gamma_multiply(0.45))).corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.label(RichText::new(&c.title).size(15.0).color(th.text));
+                                let g = egui::FontId::monospace(13.0);
+                                let line = ui::fit(ui.painter(), &format!("{:>3}  {code}", c.line + 1), &g, ui.available_width());
+                                ui.label(RichText::new(line).font(g).color(th.accent));
+                                ui.label(RichText::new(&c.help).color(th.dim));
+                            });
+                            if f.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { go = Some(c) }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let fix = egui::Button::new(RichText::new("Fix it now").color(th.panel)).fill(th.accent);
+                        if ui.add(fix).on_hover_text("Enter").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) { go = Some(&list[0].0) }
+                        if ui.button("Run anyway").clicked() { done = true; start = Some(exe.clone()) }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new("Sure a line is right? Add // kasi: ok to it.").color(th.dim).size(12.0)));
+                    });
+                    if let Some(c) = go {
+                        done = true;
+                        self.panel = Panel::Problems;
+                        if let Some(i) = self.tab_by(*id) {
+                            if i != self.active { self.switch(i) }
+                            self.jump(c.line, c.cols.0);
+                        }
+                    }
                 }
                 Modal::CloseTab(id) => {
                     let Some(i) = self.tab_by(*id) else { done = true; return };
@@ -2339,6 +2476,7 @@ impl App {
             }
             if recheck { self.check_disk() }
             self.focus_editor = true;
+            if let Some(exe) = start { self.panel = Panel::Run; self.start_program(&exe) }
         }
     }
     pub fn covered(&self) -> bool {
@@ -2439,6 +2577,8 @@ impl App {
         let ctx = ui.ctx().clone();
         self.poll();
         self.poll_build();
+        let a = self.active;
+        self.tabs[a].check();
         self.backups();
         self.keep_settings();
         if self.zoomed.is_some_and(|t| t.elapsed() > Duration::from_millis(700)) {

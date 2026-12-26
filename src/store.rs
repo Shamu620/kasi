@@ -24,6 +24,8 @@ pub struct Settings {
     pub open: Vec<PathBuf>,
     pub active: usize,
     pub debug: bool,
+    /// Stop before running a program with a critical mistake.
+    pub guard: bool,
     /// Last choice in the New file box: 0 C, 1 C++, 2 text.
     pub kind: usize,
     pub sidebar: bool,
@@ -35,7 +37,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false }
+        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, guard: true, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false }
     }
 }
 impl Settings {

@@ -165,3 +165,41 @@ fn the_shell_answers() {
     t.stop();
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// Critical mistakes are found by the real compiler too, and ordinary warnings are not called critical.
+#[test]
+fn critical_mistakes_are_found_when_building() {
+    let Some(tc) = toolchain::find(None) else {
+        assert!(!must(), "no compiler");
+        return;
+    };
+    let d = dir("critical");
+    let titles = |name: &str, src: &str| {
+        let f = d.join(name);
+        std::fs::write(&f, src).unwrap();
+        let b = toolchain::build(&f, &tc, toolchain::is_cpp(&f), Mode::Fast);
+        assert!(b.ok, "{}", b.output);
+        b.critical.iter().map(|c| (c.line + 1, c.title.clone())).collect::<Vec<_>>()
+    };
+    let head = "#include <stdio.h>\n#include <stdlib.h>\n";
+    // Ordinary warnings only.
+    assert_eq!(titles("calm.c", &format!("{head}int main(void) {{\n    int unused = 3;\n    unsigned u = 1;\n    if (u > -1) puts(\"x\");\n    return 0;\n}}\n")), []);
+    let clean = format!("{head}int main(void) {{\r\n    int *p = malloc(8);\r\n    if (p == NULL) return 1;\r\n    p[0] = 1;\r\n    printf(\"%d\", p[0]);\r\n    free(p);\r\n    return 0;\r\n}}\r\n");
+    assert_eq!(titles("clean.c", &clean), []);
+    assert_eq!(titles("clean.cpp", "#include <iostream>\n#include <vector>\n#include <string>\nint main() {\n    std::vector<std::string> v{\"a\", \"b\"};\n    v.erase(v.begin());\n    for (auto &s : v) std::cout << s;\n}\n"), []);
+    // Kasi and GCC both see this one; it is said once.
+    assert_eq!(titles("leak.c", &format!("{head}int first(const char *n) {{\n    FILE *f = fopen(n, \"r\");\n    if (!f) return -1;\n    int c = fgetc(f);\n    if (c == EOF) return 0;\n    fclose(f);\n    return c;\n}}\nint main(void) {{ return first(\"a\"); }}\n")), [(4, "f is not closed when the function returns on line 7".to_string())]);
+    let scan = titles("scan.c", &format!("{head}int main(void) {{\n    int n = 0;\n    scanf(\"%d\", n);\n    printf(\"%d\", n);\n    return 0;\n}}\n"));
+    assert_eq!(scan, [(5, "scanf or printf gets the wrong kind of value here".to_string())]);
+    let none = titles("ret.cpp", "int f(int a) {\n    if (a) return 1;\n}\nint main() { return f(1); }\n");
+    assert_eq!(none.len(), 1, "{none:?}");
+    assert_eq!(titles("said.c", &format!("{head}int main(void) {{\n    int n = 0;\n    scanf(\"%d\", n); // kasi: ok\n    printf(\"%d\", n);\n    return 0;\n}}\n")), []);
+    // Only GCC's analyzer can see this one: memory for 2 numbers, 3 used, in two functions.
+    let deep = titles("deep.c", &format!("{head}static void fill(int *p) {{\n    p[2] = 5;\n}}\nint main(void) {{\n    int *p = malloc(2 * sizeof(int));\n    if (p == NULL) return 1;\n    fill(p);\n    printf(\"%d\", p[0]);\n    free(p);\n    return 0;\n}}\n"));
+    if !deep.iter().any(|x| x.1.contains("past the end")) {
+        // Kasi's own checks work with every compiler; GCC's analyzer is a bonus that some versions lack.
+        println!("::warning::GCC's analyzer did not report the overflow on this system: {deep:?}");
+        assert!(cfg!(windows) || !must(), "{deep:?}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}

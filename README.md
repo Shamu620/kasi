@@ -44,6 +44,19 @@
 
 ![A C++ typo explained on hover, a C compiler error, and a C crash explained in plain words](assets/screens/mistakes.png)
 
+**Critical mistakes cannot hide.** Some mistakes compile and even seem to work: a file you never close, memory you never free. Most people scroll past those warnings, so Kasi stops **before** your program runs and shows you the line and the fix. **Run anyway** is always there. Ordinary warnings stay quietly in the Problems tab.
+
+![Kasi stopping a C program with an unclosed file and a C++ program with memory that is never freed](assets/screens/critical.png)
+
+| Kasi stops for | |
+|---|---|
+| Files | `fopen` without `fclose`, closed twice, used after closing, or read without checking that it opened |
+| Memory | `malloc`, `calloc`, `realloc`, `strdup` or `new` that is never freed, freed twice, used after freeing, or freed the wrong way |
+| Pointers and arrays | Going past the end of an array, returning the address of a local variable, a missing `&` in `scanf` |
+| Values and functions | A variable used before it has a value, dividing by zero, a missing `return`, a function that calls itself forever |
+
+It follows each path through a function, early returns included, and stays silent when it cannot be sure. So it will not catch everything. If you meant a line to be like that, add `// kasi: ok` to it, or turn the stop off in Settings.
+
 **Tidy code with one shortcut.** Ctrl+Shift+I fixes the spacing and indentation, in C and C++. One Ctrl+Z undoes it.
 
 ![A messy C program before and after formatting](assets/screens/format.png)
@@ -108,6 +121,7 @@ Every push builds and tests it on Windows. To build it yourself, install [Rust](
 |---|---|
 | `src/complete.rs` | Suggestions and their order |
 | `src/buffer.rs`, `src/syntax.rs` | Text, undo and highlighting |
+| `src/checks.rs` | Critical mistakes |
 | `src/lsp.rs`, `src/toolchain.rs`, `src/term.rs` | clangd, the compiler and the terminal |
 | `src/raster.rs`, `src/window.rs` | Drawing and the window |
 | `src/app.rs`, `src/view.rs`, `src/ui.rs`, `src/theme.rs` | The interface |

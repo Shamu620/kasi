@@ -1,5 +1,5 @@
 ; Makes Kasi-Setup.exe. Installs for the current user only, so no administrator rights are needed.
-#define Version "0.3.0"
+#define Version "0.4.0"
 [Setup]
 AppId={{7C1B1F0E-6E0B-4B0E-9C55-0C6B5A51CA51}
 AppName=Kasi

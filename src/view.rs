@@ -501,10 +501,15 @@ impl App {
                 inner.rect(r, 2.0, th.sel, Stroke::new(1.0, th.accent.gamma_multiply(0.6)), StrokeKind::Inside);
             }
         }
+        let red: Vec<usize> = t.problems().filter(|d| d.critical).map(|d| b.line_of(d.start)).collect();
         for l in first..last {
             let y = g.y(l);
+            let bad = red.contains(&l);
+            if bad {
+                p.rect_filled(Rect::from_min_max(pos2(rect.left() + 4.0, y + 1.0), pos2(g.text.left() - g.cw, y + g.lh - 1.0)), 5.0, th.error);
+            }
             p.text(pos2(g.text.left() - 1.5 * g.cw, y + g.lh * 0.5), Align2::RIGHT_CENTER, l + 1, FontId::monospace(g.font.size * 0.9),
-                if l == caret_line { th.text } else { th.dim.gamma_multiply(0.8) });
+                if bad { th.bg } else if l == caret_line { th.text } else { th.dim.gamma_multiply(0.8) });
             let text = b.line_text(l);
             if text.is_empty() {
                 continue;
@@ -524,20 +529,38 @@ impl App {
             inner.galley(pos2(g.text.left() + from as f32 * g.cw - g.scroll.x, y + dy), gal, th.text);
         }
         // Squiggles.
-        for d in &t.diags {
+        let mut said = vec![false; last - first];
+        // The critical ones last, so nothing covers them.
+        for d in t.problems().filter(|d| !d.critical).chain(t.problems().filter(|d| d.critical)) {
             let l = b.line_of(d.start);
             if l < first || l >= last {
                 continue;
             }
-            let c = if d.error { th.error } else { th.warn };
+            let c = if d.error || d.critical { th.error } else { th.warn };
             let x0 = g.x(ui, b, d.start);
             let end = d.end.min(b.line_end(l));
             let x1 = g.x(ui, b, end).max(x0 + g.cw);
             let y = g.y(l) + g.lh - 2.5;
             let n = (((x1 - x0) / 3.0).ceil() as usize).clamp(2, 600);
             let pts = (0..=n).map(|k| pos2((x0 + k as f32 * 3.0).min(x1), y + if k % 2 == 0 { 1.2 } else { -1.2 })).collect();
-            inner.line(pts, Stroke::new(1.2, c));
-            p.circle_filled(pos2(rect.left() + g.cw * 0.6, g.y(l) + g.lh * 0.5), 3.0, c);
+            inner.line(pts, Stroke::new(if d.critical { 1.8 } else { 1.2 }, c));
+            if !d.critical {
+                if red.contains(&l) {
+                    continue;
+                }
+                p.circle_filled(pos2(rect.left() + g.cw * 0.6, g.y(l) + g.lh * 0.5), 3.0, c);
+            } else if !std::mem::replace(&mut said[l - first], true) {
+                // The message itself, right after the code.
+                let x = g.x(ui, b, b.line_end(l)) + 2.0 * g.cw;
+                let f = FontId::proportional(g.font.size * 0.88);
+                let room = g.text.right() - x - 14.0;
+                if room > 60.0 {
+                    let gal = inner.layout_no_wrap(crate::ui::fit(&inner, &d.text, &f, room), f, th.error);
+                    let r = Rect::from_min_size(pos2(x, g.y(l) + 1.0), vec2(gal.size().x + 14.0, g.lh - 2.0));
+                    inner.rect_filled(r, 5.0, th.error.gamma_multiply(0.16));
+                    inner.galley(pos2(x + 7.0, r.center().y - gal.size().y * 0.5), gal, th.error);
+                }
+            }
         }
         // No blinking, and so no work at all, while another window is in front.
         if focus && ui.input(|i| i.focused) {
@@ -564,9 +587,9 @@ impl App {
             let r = Rect::from_min_size(pos2(track.left() + 3.0, track.top() + f * (track.height() - h)), vec2(7.0, h));
             p.rect_filled(r, 3.5, th.dim.gamma_multiply(0.35));
         }
-        for d in &t.diags {
+        for d in t.problems() {
             let y = track.top() + b.line_of(d.start) as f32 / b.lines() as f32 * track.height();
-            p.rect_filled(Rect::from_min_size(pos2(track.left() + 3.0, y), vec2(7.0, 2.5)), 0.0, if d.error { th.error } else { th.warn });
+            p.rect_filled(Rect::from_min_size(pos2(track.left() + 3.0, y), vec2(7.0, 2.5)), 0.0, if d.error || d.critical { th.error } else { th.warn });
         }
     }
 
@@ -701,7 +724,7 @@ impl App {
             });
         }
         if let Some(h) = self.hover.as_ref().filter(|h| self.popup.is_none() && h.since.elapsed() >= Duration::from_millis(430)) {
-            let probs: Vec<_> = self.tabs[i].diags.iter().filter(|d| d.start <= h.pos && h.pos < d.end.max(d.start + 1)).collect();
+            let probs: Vec<_> = self.tabs[i].problems().filter(|d| d.start <= h.pos && h.pos < d.end.max(d.start + 1)).collect();
             if probs.is_empty() && h.text.is_none() {
                 return;
             }
@@ -712,7 +735,10 @@ impl App {
                 frame.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_max_width(520.0);
                     for d in probs {
-                        ui.label(egui::RichText::new(&d.text).color(if d.error { th.error } else { th.warn }));
+                        ui.label(egui::RichText::new(&d.text).color(if d.error || d.critical { th.error } else { th.warn }));
+                        if !d.help.is_empty() {
+                            ui.label(egui::RichText::new(&d.help).color(th.text));
+                        }
                     }
                     if let Some(t) = &h.text {
                         ui.label(egui::RichText::new(t).font(FontId::monospace(g.font.size * 0.88)));

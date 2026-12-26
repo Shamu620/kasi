@@ -1,4 +1,5 @@
 //! Finds a C/C++ compiler and clangd without any setup, and compiles and runs a file.
+use crate::checks;
 use crate::lsp::hidden;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -185,6 +186,8 @@ pub struct Built {
     pub output: String,
     pub problems: Vec<Problem>,
     pub ms: u128,
+    /// Mistakes that compile but can crash, leak or lose data.
+    pub critical: Vec<checks::Critical>,
 }
 pub fn exe_for(path: &Path) -> PathBuf {
     path.with_extension(if cfg!(windows) { "exe" } else { "out" })
@@ -193,6 +196,8 @@ pub fn exe_for(path: &Path) -> PathBuf {
 pub fn build(path: &Path, tc: &Toolchain, cpp: bool, mode: Mode) -> Built {
     let t0 = std::time::Instant::now();
     let exe = exe_for(path);
+    let source = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n")).unwrap_or_default();
+    let deeper = if cpp { None } else { analyze(path, tc, &source) };
     let once = || {
         let mut cmd = Command::new(tc.driver(cpp));
         cmd.args(flags(cpp)).args(build_flags(mode)).arg("-fdiagnostics-color=always").arg(path).arg("-o").arg(&exe).arg("-lm");
@@ -214,7 +219,60 @@ pub fn build(path: &Path, tc: &Toolchain, cpp: bool, mode: Mode) -> Built {
     }
     let output = output.replace("\r\n", "\n");
     let problems = parse_problems(&strip_ansi(&output));
-    Built { ok, exe, output, problems, ms: t0.elapsed().as_millis() }
+    let ms = t0.elapsed().as_millis();
+    let mut critical = vec![];
+    if ok {
+        let mut found = problems.clone();
+        // It started first, so it is normally done by now. The program never waits long for it.
+        found.extend(deeper.and_then(|rx| rx.recv_timeout(std::time::Duration::from_secs(3)).ok()).unwrap_or_default());
+        let me = path.file_name();
+        let more = found.iter().filter(|p| !p.error && Path::new(&p.file).file_name() == me).filter(|p| !source.lines().nth(p.line.max(1) - 1).is_some_and(checks::allowed));
+        let more = more.filter_map(|p| checks::from_compiler(p.line.max(1) - 1, p.col.max(1) - 1, &p.text)).collect();
+        critical = checks::combine(checks::check(&source, cpp), more);
+    }
+    Built { ok, exe, output, problems, ms, critical }
+}
+/// GCC's own path-following check. It runs beside the build, so neither the program nor its speed is touched.
+fn analyze(path: &Path, tc: &Toolchain, source: &str) -> Option<std::sync::mpsc::Receiver<Vec<Problem>>> {
+    // Very long files can take it a while.
+    if source.lines().count() > 4000 || gcc_version(&tc.gcc) < 12 {
+        return None;
+    }
+    let mut cmd = Command::new(&tc.gcc);
+    cmd.args(flags(false)).args(["-O0", "-fanalyzer", "-fdiagnostics-plain-output", "-fanalyzer-verbosity=0", "-S", "-o", "-"]).arg(path);
+    if let Some(d) = path.parent() {
+        cmd.current_dir(d);
+    }
+    cmd.env("LC_ALL", "C").env("PATH", path_with(tc)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = hidden(&mut cmd).spawn().ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(o) = child.wait_with_output() {
+            let mut p = parse_problems(&String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"));
+            // Everything else is in the normal build already.
+            p.retain(|p| p.text.contains("[-Wanalyzer-"));
+            let _ = tx.send(p);
+        }
+    });
+    Some(rx)
+}
+/// GCC's main version, or 0 for clang and anything that will not say. Asked once per compiler.
+fn gcc_version(gcc: &Path) -> u32 {
+    static KNOWN: std::sync::Mutex<Option<(PathBuf, u32)>> = std::sync::Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, v)) = known.as_ref().filter(|k| k.0 == gcc) {
+        return *v;
+    }
+    let mut v = 0;
+    if gcc.file_stem().is_some_and(|n| n == "gcc") {
+        let mut cmd = Command::new(gcc);
+        cmd.arg("-dumpversion").stdin(Stdio::null());
+        if let Ok(o) = hidden(&mut cmd).output() {
+            v = String::from_utf8_lossy(&o.stdout).trim().split('.').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        }
+    }
+    *known = Some((gcc.into(), v));
+    v
 }
 /// Remove colour codes such as ESC[01;31m and links (ESC]8;;...ESC\\).
 pub fn strip_ansi(s: &str) -> String {

@@ -3,6 +3,7 @@
 //! Everything except `app`, `editor` and `theme` is free of UI code, so it can be tested on its own.
 pub mod app;
 pub mod buffer;
+pub mod checks;
 pub mod complete;
 pub mod lsp;
 pub mod syntax;
