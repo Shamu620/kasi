@@ -1,14 +1,25 @@
 # Kasi
 
-**A lightning-fast C and C++ editor for people who are learning.**
+**A lightning-fast C and C++ editor written in RUST 🦀**
 
 *Kasi* is Swahili for *speed*. Open it, write code, press **Run**. That's all there is to it.
 
-![Kasi running a program](assets/screenshot.png)
+![The Kasi window with a C++ program that asked for three marks and printed their average. Numbers mark its main parts.](assets/screenshot.png)
+
+| | |
+|---|---|
+| **1. Your files** | Only `.c`, `.cpp` and `.txt`, so nothing else gets in the way. Drag one onto the code to open it |
+| **2. Tabs** | Drag to reorder, scroll with the wheel. A dot means unsaved |
+| **3. Fast or Debug** | Fast compiles with `-O3`. Click to switch |
+| **4. Run** | One click saves, compiles and runs |
+| **5. Tools** | Find, terminal, all commands, settings |
+| **6. Your code** | C and C++, coloured and checked as you type |
+| **7. Your program** | Runs right here and reads what you type |
+| **8. Status** | Language, clangd, and the memory used by Kasi + clangd |
 
 ## Why Kasi
 
-**It launches in less tha 1.5 seconds!** Some heavier editors take 15 to 20 seconds to start on the same laptop, so Kasi opens **up to 10 times faster**. You are writing code while they are still loading.
+**It launches in less than 1.5 seconds!** Some heavier editors take 15 to 20 seconds to start on the same laptop, so Kasi opens **up to 10 times faster**. You are writing code while they are still loading.
 
 **Lightning fast after that, too.** Kasi is a native Rust program with its own drawing code. It redraws only the parts of the window that changed, so typing stays instant even in a file with 60,000 lines.
 
@@ -16,15 +27,34 @@
 
 **Completion that does the heavy lifting.** This is what Kasi cares about most:
 
-- Suggestions appear as you type, with the ones people really use at the top: `pb` gives `push_back`
-- The `#include` you forgot is added for you: `so` gives `std::sort` and adds `<algorithm>`
-- Parameter hints show what each function expects while you fill it in
-- Templates for `main`, `for`, `while`, `switch`, `struct` and `class`
-- Write the value first: `score.if` becomes `if (score) { }`, and `n.fori` becomes a counting loop
+![Suggestions in C and C++, side by side](assets/screens/completion.png)
+
+- **The useful ones come first.** In C++, `pb` gives `push_back`. In C, `s->` lists the members of your struct
+- **Forgotten headers are added for you.** `mal` gives `malloc` and `#include <stdlib.h>` in C; `sor` gives `std::sort` and `#include <algorithm>` in C++
+- **Parameter hints** show what a function expects while you fill it in
+- **Templates** for `main`, `for`, `while`, `switch`, `struct` and `class`
+
+**Write the value first, and Kasi writes the rest.** Type `marks.for`, press Enter, and you get the right loop for the language you are in. `score.if`, `n.fori`, `x.printf` and `x.return` work the same way.
+
+![marks.for becoming a sizeof loop in C and a range-based loop in C++](assets/screens/postfix.png)
 
 **Simple.** One button saves, compiles and runs your program in the built-in terminal, where it can read what you type. Nothing to configure.
 
-**Made for learners.** Mistakes are underlined while you type. Click a compiler error to go to the line. When a program crashes, Kasi says why in plain words, such as "it used memory it does not own. Check pointers and array indexes".
+**Made for learners.** Mistakes are underlined while you type: hover over one to see why. Click a compiler error to go to the line. When a program crashes, Kasi says what went wrong in plain words.
+
+![A C++ typo explained on hover, a C compiler error, and a C crash explained in plain words](assets/screens/mistakes.png)
+
+**Tidy code with one shortcut.** Ctrl+Shift+I fixes the spacing and indentation, in C and C++. One Ctrl+Z undoes it.
+
+![A messy C program before and after formatting](assets/screens/format.png)
+
+**Easy to find your way around.** Pick C, C++ or text when you make a file, search every command with Ctrl+Shift+P, or right-click for the common ones.
+
+![The New file box, the right-click menu and the list of commands](assets/screens/tools.png)
+
+**Yours to dress up.** 10 themes and 8 fonts.
+
+![Six of the ten themes, showing C and C++ code](assets/screens/themes.png)
 
 ## What Kasi is not
 
@@ -55,6 +85,7 @@ You also need a C/C++ compiler. Kasi finds the MinGW that comes with Code::Block
 | All commands | Ctrl+Shift+P |
 | Terminal / Problems / Files | Ctrl+` / Ctrl+Shift+M / Ctrl+B |
 | Suggestions now | Ctrl+Space |
+| Format code / Rename a variable or function | Ctrl+Shift+I / F2 |
 | Go to definition / back | F12 or Ctrl+click / Alt+Left |
 | Find / Replace / Go to line | Ctrl+F / Ctrl+H / Ctrl+G |
 | Comment / Duplicate / Delete line | Ctrl+/ / Ctrl+D / Ctrl+Shift+K |

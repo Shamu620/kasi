@@ -3,7 +3,7 @@ use crate::buffer::{Buffer, Change, Sel};
 use crate::complete::{self, Item, Place, Ranked};
 use crate::lsp::{self, Lsp, Msg};
 use crate::store::{self, Backup, Settings};
-use crate::syntax::Lexer;
+use crate::syntax::{self, Lexer};
 use crate::theme::{self, Theme};
 use crate::term::{self, Term};
 use crate::toolchain::{self, Built, Mode, Toolchain};
@@ -98,6 +98,9 @@ enum Ask {
     Sig(u64),
     Hover(u64, usize),
     Goto,
+    /// Tab and the version the edits were made for.
+    Format(u64, i32),
+    Rename(u64, i32, String),
 }
 /// The New file box.
 struct Making {
@@ -190,8 +193,26 @@ pub struct App {
     away_since: Option<Instant>,
     asleep: bool,
     pub focus_editor: bool,
+    tab_scroll: f32,
+    /// Where the tabs and the text are, for files dropped on them.
+    strip: egui::Rect,
+    pub text_rect: egui::Rect,
+    tab_shown: (u64, usize, i32),
+    /// New name being typed for the symbol under the caret.
+    rename: Option<String>,
+    started: Instant,
+    /// Set when the editor's menu asks for the clipboard; the window delivers it.
+    pub paste: bool,
 }
 
+/// A name C and C++ accept, and not one of their own words.
+fn is_name(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && c.all(crate::buffer::is_word)
+        && !syntax::KEYWORDS_CPP.contains(&s)
+        && !syntax::KEYWORDS_C.contains(&s)
+}
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -286,16 +307,27 @@ impl App {
             away_since: None,
             asleep: false,
             focus_editor: true,
+            tab_scroll: 0.0,
+            strip: egui::Rect::NOTHING,
+            text_rect: egui::Rect::NOTHING,
+            tab_shown: (0, 0, 0),
+            rename: None,
+            started: Instant::now(),
+            paste: false,
             settings,
         };
         app.tree.set(app.settings.folder.clone().filter(|d| d.is_dir()));
         app.start_clangd();
-        for p in app.settings.open.clone() {
+        let (open, seen) = (app.settings.open.clone(), app.settings.files.clone());
+        for p in open {
             if p.is_file() && store::allowed(&p) {
                 app.open(&p);
             }
         }
-        app.active = app.settings.active.min(app.tabs.len().saturating_sub(1));
+        // Files may have gone missing meanwhile, so find the last one by name rather than by number.
+        let front = app.settings.open.get(app.settings.active).cloned();
+        app.active = app.tabs.iter().position(|t| t.path == front).unwrap_or(0);
+        app.settings.files = seen;
         app.recover();
         for f in files {
             app.open(&std::path::absolute(&f).unwrap_or(f));
@@ -482,8 +514,14 @@ impl App {
                     p.set_extension(store::KINDS[order[0]]);
                 }
                 if !store::allowed(&p) {
-                    self.modal = Some(Modal::Message(format!("{}. Nothing was saved yet; choose one of those.", store::ONLY)));
-                    return false;
+                    // "v1.2" means v1.2.c; "a.h" is refused.
+                    let name = store::with_ext(&p.file_name().unwrap_or_default().to_string_lossy(), store::KINDS[order[0]]);
+                    p.set_file_name(&name);
+                    let why = store::name_problem(&name).map(String::from).or_else(|| p.exists().then(|| format!("{name} already exists")));
+                    if let Some(why) = why {
+                        self.modal = Some(Modal::Message(format!("{why}. Nothing was saved yet.")));
+                        return false;
+                    }
                 }
                 if self.tabs.iter().any(|t| t.id != id && t.path.as_ref().is_some_and(|q| lsp::same_path(&q.to_string_lossy(), &p.to_string_lossy()))) {
                     self.modal = Some(Modal::Message("That file is already open in another tab.".into()));
@@ -492,7 +530,19 @@ impl App {
                 p
             }
         };
-        let bytes = store::encode(&self.tabs[i].buf.disk_text(), self.tabs[i].latin1);
+        let text = self.tabs[i].buf.disk_text();
+        // Never write over a change another program made since this file was read.
+        if self.tabs[i].path.as_ref() == Some(&path) && self.tabs[i].mtime.is_some() {
+            let now = mtime(&path);
+            if now.is_some() && now != self.tabs[i].mtime {
+                self.tabs[i].mtime = now;
+                if store::read_text(&path).is_ok_and(|(t, _)| t != text) {
+                    self.modal = Some(Modal::Changed(id));
+                    return false;
+                }
+            }
+        }
+        let bytes = store::encode(&text, self.tabs[i].latin1);
         if let Err(e) = store::write_atomic(&path, &bytes) {
             self.modal = Some(Modal::Message(format!("Could not save {}: {e}. Your text is still here.", path.display())));
             return false;
@@ -501,6 +551,7 @@ impl App {
             self.set_path(id, path.clone());
         }
         let t = &mut self.tabs[i];
+        t.latin1 = t.latin1 && text.chars().all(|c| (c as u32) < 256);
         t.buf.mark_saved();
         t.mtime = mtime(&path);
         let uri = t.uri.clone();
@@ -527,7 +578,7 @@ impl App {
     }
     fn close(&mut self, i: usize) {
         if self.tabs[i].buf.dirty() && !(self.tabs[i].path.is_none() && self.tabs[i].buf.is_empty()) {
-            self.active = i;
+            self.switch(i);
             self.modal = Some(Modal::CloseTab(self.tabs[i].id));
         } else {
             self.drop_tab(i);
@@ -551,17 +602,31 @@ impl App {
         for i in 0..self.tabs.len() {
             let Some(p) = self.tabs[i].path.clone() else { continue };
             let now = mtime(&p);
-            if now.is_none() || now == self.tabs[i].mtime {
+            if now == self.tabs[i].mtime {
                 continue;
             }
-            self.tabs[i].mtime = now;
+            if now.is_none() {
+                // Deleted or moved: the only copy is the one in this tab.
+                let t = &mut self.tabs[i];
+                t.mtime = None;
+                t.buf.mark_unsaved();
+                t.backed_up = -1;
+                let n = t.name();
+                self.say(format!("{n} is no longer on disk. Save to keep it"));
+                continue;
+            }
             let Ok((text, latin1)) = store::read_text(&p) else { continue };
             if text == self.tabs[i].buf.disk_text() {
-                continue;
-            }
-            if self.tabs[i].buf.dirty() {
-                self.modal = Some(Modal::Changed(self.tabs[i].id));
+                self.tabs[i].mtime = now;
+                self.tabs[i].buf.mark_saved();
+            } else if self.tabs[i].buf.dirty() {
+                // One question at a time; the next file is asked about after this one.
+                if self.modal.is_none() {
+                    self.tabs[i].mtime = now;
+                    self.modal = Some(Modal::Changed(self.tabs[i].id));
+                }
             } else {
+                self.tabs[i].mtime = now;
                 self.reload(i, &text, latin1);
             }
         }
@@ -599,6 +664,7 @@ impl App {
             Ok(l) => {
                 self.mem.2.store(l.pid(), Ordering::Relaxed);
                 self.lsp = Some(l);
+                self.started = Instant::now();
                 for i in 0..self.tabs.len() {
                     self.lsp_open(i);
                 }
@@ -695,7 +761,8 @@ impl App {
             self.message(m);
         }
         if gone {
-            self.crashes += 1;
+            // Only a run of quick failures counts; one crash an hour is just restarted.
+            self.crashes = if self.started.elapsed() > Duration::from_secs(120) { 1 } else { self.crashes + 1 };
             self.start_none();
             if self.crashes <= 5 {
                 self.restart_at = Some(Instant::now() + Duration::from_millis(400 * self.crashes as u64));
@@ -812,13 +879,133 @@ impl App {
                         };
                         if found {
                             self.back.push(from);
+                            if self.back.len() > 100 { self.back.remove(0); }
                             self.jump(rg[0], rg[1]);
                         }
                     }
                     None => self.say("No definition found"),
                 }
             }
+            Some(Ask::Format(tab, version)) => {
+                let Some(i) = self.tab_by(tab).filter(|i| self.tabs[*i].buf.version == version) else { return };
+                if !ok {
+                    return self.say("This code could not be formatted");
+                }
+                let old = self.tabs[i].buf.text();
+                let mut b = Buffer::new(&old);
+                self.apply_edits(&mut b, r);
+                let own = self.tabs[i].lsp_path.ancestors().skip(1).any(|d| d.join(".clang-format").is_file());
+                let new = if own { b.text() } else { syntax::widen(&b.text(), self.tabs[i].cpp, self.tabs[i].buf.uses_tabs()) };
+                if new == old {
+                    return self.say("Already tidy");
+                }
+                self.tabs[i].buf.replace_middle(&new);
+                self.sync(i);
+                self.close_popups();
+                self.say("Formatted. Ctrl+Z undoes it");
+            }
+            Some(Ask::Rename(tab, version, name)) => {
+                let Some(i) = self.tab_by(tab).filter(|i| self.tabs[*i].buf.version == version) else { return };
+                if !ok {
+                    let why = m["error"]["message"].as_str().unwrap_or("").trim_start_matches("Cannot rename symbol: ").to_string();
+                    return self.say(format!("Not renamed: {why}"));
+                }
+                // Either a map from file to edits, or a list of files with edits.
+                let mut files: Vec<(String, Value)> = r["changes"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect();
+                files.extend(r["documentChanges"].as_array().into_iter().flatten().map(|d| (d["textDocument"]["uri"].as_str().unwrap_or("").to_string(), d["edits"].clone())));
+                let mine = |u: &str| lsp::from_uri(u).is_some_and(|p| lsp::same_path(&p, &self.tabs[i].lsp_path.to_string_lossy()));
+                if files.len() != 1 || !mine(&files[0].0) {
+                    return self.say("Not renamed: it is also used in other files");
+                }
+                let edits = files.remove(0).1;
+                let n = edits.as_array().map_or(0, Vec::len);
+                let mut b = std::mem::replace(&mut self.tabs[i].buf, Buffer::new(""));
+                self.apply_edits(&mut b, &edits);
+                self.tabs[i].buf = b;
+                self.sync(i);
+                self.say(format!("Renamed to {name} in {n} place{}", if n == 1 { "" } else { "s" }));
+            }
             None => {}
+        }
+    }
+    /// Apply a server's list of edits as one undo step, last first so positions stay right.
+    fn apply_edits(&self, b: &mut Buffer, list: &Value) {
+        let mut e: Vec<(usize, usize, String)> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let r = complete::range(&x["range"])?;
+                Some((b.pos(r[0], r[1]), b.pos(r[2], r[3]), x["newText"].as_str()?.to_string()))
+            })
+            .collect();
+        e.sort_by_key(|x| x.0);
+        b.group(|b| {
+            for (s, t, n) in e.iter().rev() {
+                b.edit_keep(*s, *t, n);
+            }
+        });
+    }
+    fn format(&mut self) {
+        let t = &self.tabs[self.active];
+        if t.plain {
+            return;
+        }
+        let (id, v, params) = (t.id, t.buf.version, json!({"textDocument": {"uri": t.uri}, "options": {"tabSize": 4, "insertSpaces": true}}));
+        match &mut self.lsp {
+            Some(l) if t.opened => {
+                let r = l.request("textDocument/formatting", params);
+                self.asks.insert(r, Ask::Format(id, v));
+            }
+            _ => self.say("Formatting needs clangd"),
+        }
+    }
+    fn ask_rename(&mut self) {
+        let t = &self.tabs[self.active];
+        let (a, b) = t.buf.word_at(t.buf.sel.head);
+        let w = t.buf.slice(a, b);
+        if t.plain || !is_name(&w) {
+            return self.say("Put the caret on a name first");
+        }
+        if self.lsp.is_none() {
+            return self.say("Renaming needs clangd");
+        }
+        self.close_popups();
+        self.rename = Some(w);
+    }
+    fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some(mut s) = self.rename.take() else { return };
+        let th = self.theme;
+        let (mut go, mut close) = (false, false);
+        let r = egui::Modal::new(egui::Id::unique("rename")).frame(card(th).fill(th.panel).shadow(shadow()).inner_margin(egui::Margin::same(18))).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label(RichText::new("Rename everywhere in this file").size(16.0));
+            ui.add_space(6.0);
+            let e = ui.add(egui::TextEdit::singleline(&mut s).font(egui::FontId::monospace(15.0)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
+            if e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = true }
+            e.request_focus();
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                go |= ui.add_enabled(is_name(&s), egui::Button::new(RichText::new("Rename").color(th.bg)).fill(th.accent)).clicked();
+                close |= ui.button("Cancel").clicked();
+            });
+        });
+        if close || r.should_close() {
+            self.focus_editor = true;
+            return;
+        }
+        if !go || !is_name(&s) {
+            self.rename = Some(s);
+            return;
+        }
+        self.focus_editor = true;
+        let i = self.active;
+        let mut params = self.at(i, self.tabs[i].buf.sel.head);
+        params["newName"] = json!(s);
+        let (id, v) = (self.tabs[i].id, self.tabs[i].buf.version);
+        if let Some(l) = &mut self.lsp {
+            let r = l.request("textDocument/rename", params);
+            self.asks.insert(r, Ask::Rename(id, v, s));
         }
     }
     fn diagnostics(&mut self, p: lsp::Diagnostics) {
@@ -839,7 +1026,9 @@ impl App {
             .map(|d| {
                 let (a, b) = (t.buf.pos(d.range.start.line, d.range.start.character), t.buf.pos(d.range.end.line, d.range.end.character));
                 // Keep only the message itself; clangd appends notes after a blank line.
-                let text = d.message.split("\n\n").next().unwrap_or("").to_string();
+                let text = d.message.split("\n\n").next().unwrap_or("");
+                // clangd advertises fixes that Kasi has no button for.
+                let text = text.replace(" (fix available)", "").replace(" (fixes available)", "");
                 Diag { start: a, end: b.max(a), error: d.severity.unwrap_or(1) == 1, text }
             })
             .collect();
@@ -1039,6 +1228,40 @@ impl App {
         }
     }
 
+    /// The right-click menu of the text area.
+    pub fn edit_menu(&mut self, ui: &mut egui::Ui) {
+        let i = self.active;
+        let (some, plain) = (!self.tabs[i].buf.sel.is_empty(), self.tabs[i].plain);
+        let item = |ui: &mut egui::Ui, on: bool, name: &str, key: &str| ui.add_enabled(on, egui::Button::new(name).shortcut_text(key)).clicked();
+        ui.set_min_width(210.0);
+        let mut hit = true;
+        if item(ui, some, "Cut", "Ctrl+X") {
+            let t = self.tabs[i].buf.cut();
+            ui.ctx().copy_text(t);
+            self.sync(i);
+        } else if item(ui, some, "Copy", "Ctrl+C") {
+            ui.ctx().copy_text(self.tabs[i].buf.copy());
+        } else if item(ui, true, "Paste", "Ctrl+V") {
+            self.paste = true;
+        } else if item(ui, true, "Select all", "Ctrl+A") {
+            self.tabs[i].buf.select_all();
+        } else if !plain && { ui.separator(); item(ui, true, "Go to definition", "F12") } {
+            self.exec(Cmd::Definition);
+        } else if !plain && item(ui, true, "Rename", "F2") {
+            self.exec(Cmd::Rename);
+        } else if !plain && item(ui, true, "Comment or uncomment", "Ctrl+/") {
+            self.exec(Cmd::Comment);
+        } else if !plain && item(ui, true, "Format code", "Ctrl+Shift+I") {
+            self.exec(Cmd::Format);
+        } else {
+            hit = false;
+        }
+        if hit {
+            self.focus_editor = true;
+            ui.close();
+        }
+    }
+
     // ---- moving about ----
     pub fn jump(&mut self, line: usize, col: usize) {
         let t = &mut self.tabs[self.active];
@@ -1132,7 +1355,12 @@ impl App {
             if let Some(why) = toolchain::explain_exit(x.code, x.signal.as_deref()) {
                 self.run.print(&format!("\x1b[33mThe program stopped because {why}.\x1b[0m\r\n"));
             }
-            self.focus_editor = true;
+            // If the user was typing input, a last Enter must not land in the code. Esc or a click goes back.
+            if self.run.used {
+                self.run.print("\x1b[2mPress Esc to go back to your code.\x1b[0m\r\n");
+            } else if self.panel == Panel::Run {
+                self.focus_editor = true;
+            }
         }
         if self.shell.poll(&ctx).is_some() {
             // "exit" closes the panel, as elsewhere.
@@ -1339,6 +1567,8 @@ impl App {
                 self.settings.debug = !self.settings.debug;
                 self.say(if self.settings.debug { "Debug build: no optimizing, easy to step through" } else { "Fast build: -O3, tuned for this computer" });
             }
+            Cmd::Format => self.format(),
+            Cmd::Rename => self.ask_rename(),
             Cmd::Definition => self.goto_definition(),
             Cmd::Back => self.go_back(),
             Cmd::Find => self.open_find(false),
@@ -1440,7 +1670,7 @@ impl App {
             })
         };
         let none = Modifiers::NONE;
-        if self.palette.is_some() || self.making.is_some() {
+        if self.palette.is_some() || self.making.is_some() || self.rename.is_some() {
             return;
         }
         let alt = Modifiers::ALT;
@@ -1449,7 +1679,7 @@ impl App {
             (ctrl, Key::N, Cmd::New), (ctrl, Key::O, Cmd::Open), (shift, Key::O, Cmd::OpenFolder),
             (ctrl, Key::S, Cmd::Save), (shift, Key::S, Cmd::SaveAs), (ctrl, Key::W, Cmd::Close),
             (none, Key::F5, Cmd::Run), (none, Key::F9, Cmd::Run), (Modifiers::SHIFT, Key::F5, Cmd::Stop), (ctrl, Key::F9, Cmd::Build),
-            (none, Key::F12, Cmd::Definition), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
+            (none, Key::F12, Cmd::Definition), (none, Key::F2, Cmd::Rename), (shift, Key::I, Cmd::Format), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
             (ctrl, Key::G, Cmd::Line), (ctrl, Key::Backtick, Cmd::Terminal), (shift, Key::M, Cmd::Problems), (ctrl, Key::B, Cmd::Sidebar),
             (ctrl, Key::Comma, Cmd::Settings), (shift, Key::P, Cmd::Palette), (ctrl, Key::Plus, Cmd::Bigger), (ctrl, Key::Equals, Cmd::Bigger),
             (shift, Key::Plus, Cmd::Bigger), (ctrl, Key::Minus, Cmd::Smaller),
@@ -1563,50 +1793,135 @@ impl App {
         if let Some(c) = cmd.get() { self.exec(c) }
     }
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        const GAP: f32 = 4.0;
         let th = self.theme;
-        let (mut go, mut close) = (None, None);
-        let active = self.tabs[self.active].id;
-        egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(30.0);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, t) in self.tabs.iter().enumerate() {
-                    let on = i == self.active;
-                    let f = egui::FontId::proportional(13.5);
-                    let name = t.name();
-                    let g = ui.painter().layout_no_wrap(name.clone(), f, if on { th.text } else { th.dim });
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 62.0, 30.0), egui::Sense::click());
-                    let p = ui.painter();
-                    if on {
-                        p.rect(r, 8.0, th.bg, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
-                        p.hline(r.left() + 12.0..=r.right() - 12.0, r.bottom() - 1.5, egui::Stroke::new(2.0, th.accent));
-                    } else if resp.hovered() {
-                        p.rect_filled(r, 8.0, th.line);
-                    }
-                    let (b, bc) = ui::badge(&name, th);
-                    p.text(r.left_center() + egui::vec2(17.0, 0.0), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(11.5), bc);
-                    let h = g.size().y;
-                    p.galley(r.left_center() + egui::vec2(30.0, -h * 0.5), g, th.text);
-                    let xr = egui::Rect::from_center_size(r.right_center() - egui::vec2(17.0, 0.0), egui::vec2(20.0, 20.0));
-                    let x = ui.interact(xr, ui.scope_id().with(("x", t.id)), egui::Sense::click());
-                    if x.hovered() { ui.painter().rect_filled(xr, 5.0, th.sel); }
-                    // A dot means unsaved; it turns into a cross under the pointer.
-                    if t.buf.dirty() && !x.hovered() {
-                        ui.painter().circle_filled(xr.center(), 4.0, th.accent);
-                    } else if on || resp.hovered() || x.hovered() {
-                        ui::icon(ui.painter(), Icon::Close, xr.center(), 12.0, th.dim);
-                    }
-                    if x.on_hover_text("Close (Ctrl+W)").clicked() { close = Some(i) } else if resp.clicked() { go = Some(i) }
-                    if resp.middle_clicked() { close = Some(i) }
-                    if on && ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or(egui::Id::unique("shown"), 0u64), active) != active) {
-                        resp.scroll_to_me(None);
-                    }
-                    if let Some(p) = &t.path { resp.on_hover_text(p.display().to_string()); }
+        let ctx = ui.ctx().clone();
+        let room = ui.max_rect();
+        let names: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ui.painter().layout_no_wrap(t.name(), egui::FontId::proportional(13.5), if i == self.active { th.text } else { th.dim }))
+            .collect();
+        let widths: Vec<f32> = names.iter().map(|g| g.size().x + 62.0).collect();
+        let total = widths.iter().sum::<f32>() + GAP * (widths.len() - 1) as f32;
+        let over = total > room.width();
+        // Arrows and a list of every open file appear once the tabs no longer fit.
+        let view = if over { egui::Rect::from_min_max(room.min, room.max - egui::vec2(100.0, 0.0)) } else { room };
+        let max = (total - view.width()).max(0.0);
+        if ui.rect_contains_pointer(room) {
+            // An ordinary mouse wheel moves the tabs too.
+            let d = ctx.input(|i| i.smooth_scroll_delta());
+            self.tab_scroll -= if d.x.abs() > d.y.abs() { d.x } else { d.y };
+        }
+        let now = (self.tabs[self.active].id, self.tabs.len(), view.width() as i32);
+        if self.tab_shown != now {
+            // Another file came to the front: bring its tab into view.
+            self.tab_shown = now;
+            let left = widths[..self.active].iter().map(|w| w + GAP).sum::<f32>();
+            self.tab_scroll = self.tab_scroll.min((left - 24.0).max(0.0)).max(left + widths[self.active] + 24.0 - view.width());
+        }
+        self.tab_scroll = self.tab_scroll.clamp(0.0, max);
+
+        let (mut go, mut close, mut only) = (None, None, None);
+        // Where a dragged tab should move to.
+        let mut shift: Option<(usize, usize)> = None;
+        let mut x = view.left() - self.tab_scroll;
+        for (i, (g, w)) in names.into_iter().zip(&widths).enumerate() {
+            let r = egui::Rect::from_min_size(egui::pos2(x, view.top()), egui::vec2(*w, 30.0));
+            x += w + GAP;
+            let seen = r.intersect(view);
+            if seen.width() < 2.0 {
+                continue;
+            }
+            let t = &self.tabs[i];
+            let on = i == self.active;
+            let resp = ui.interact(seen, egui::Id::unique(("tab", t.id)), egui::Sense::click_and_drag());
+            let held = resp.dragged_by(egui::PointerButton::Primary);
+            if let (true, Some(at)) = (held, ctx.input(|i| i.pointer.interact_pos())) {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                // Swap once the pointer is past the middle of the neighbour, so uneven tabs never flicker.
+                if i + 1 < widths.len() && at.x > r.right() + GAP + widths[i + 1] * 0.5 {
+                    shift = Some((i, i + 1));
+                } else if i > 0 && at.x < r.left() - GAP - widths[i - 1] * 0.5 {
+                    shift = Some((i, i - 1));
+                }
+                if over && (at.x > view.right() - 24.0 || at.x < view.left() + 24.0) {
+                    // Held at an edge: keep going.
+                    self.tab_scroll = (self.tab_scroll + if at.x < view.center().x { -8.0 } else { 8.0 }).clamp(0.0, max);
+                    ctx.request_repaint();
+                }
+            }
+            let xr = egui::Rect::from_center_size(r.right_center() - egui::vec2(17.0, 0.0), egui::vec2(20.0, 20.0));
+            let xs = xr.intersect(view);
+            let cross = (xs.width() > 8.0).then(|| ui.interact(xs, egui::Id::unique(("tab-x", t.id)), egui::Sense::click()));
+            let near = cross.as_ref().is_some_and(|c| c.hovered());
+            let p = ui.painter().with_clip_rect(view);
+            if on {
+                p.rect(r, 8.0, th.bg, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+                p.hline(r.left() + 12.0..=r.right() - 12.0, r.bottom() - 1.5, egui::Stroke::new(2.0, th.accent));
+            } else if held || resp.hovered() || near {
+                p.rect_filled(r, 8.0, if held { th.sel } else { th.line });
+            }
+            let (b, bc) = ui::badge(&t.name(), th);
+            p.text(r.left_center() + egui::vec2(17.0, 0.0), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(11.5), bc);
+            let h = g.size().y;
+            p.galley(r.left_center() + egui::vec2(30.0, -h * 0.5), g, th.text);
+            if near { p.rect_filled(xr, 5.0, th.sel); }
+            // A dot means unsaved; it turns into a cross under the pointer.
+            if t.buf.dirty() && !near {
+                p.circle_filled(xr.center(), 4.0, th.accent);
+            } else if on || resp.hovered() || near {
+                ui::icon(&p, Icon::Close, xr.center(), 12.0, th.dim);
+            }
+            if cross.is_some_and(|c| c.on_hover_text("Close (Ctrl+W)").clicked()) { close = Some(i) } else if resp.clicked() { go = Some(i) }
+            if resp.middle_clicked() { close = Some(i) }
+            resp.context_menu(|ui| {
+                if ui.button("Close").clicked() { close = Some(i); ui.close() }
+                if self.tabs.len() > 1 && ui.button("Close the others").clicked() { only = Some(t.id); ui.close() }
+                if let Some(p) = &t.path {
+                    if ui.button("Copy its path").clicked() { ui.ctx().copy_text(p.display().to_string()); ui.close() }
                 }
             });
-        });
+            if let Some(p) = &t.path { resp.on_hover_text(p.display().to_string()); }
+        }
+        if over {
+            let bar = egui::Rect::from_min_max(egui::pos2(view.right() + 4.0, room.top()), room.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let page = view.width() * 0.7;
+                if ui::icon_button(ui, Icon::Left, false, th, "Earlier files").clicked() { self.tab_scroll = (self.tab_scroll - page).max(0.0) }
+                if ui::icon_button(ui, Icon::Right, false, th, "Later files").clicked() { self.tab_scroll = (self.tab_scroll + page).min(max) }
+                let all = ui::icon_button(ui, Icon::Down, false, th, "All open files");
+                egui::Popup::menu(&all).show(|ui| {
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        for (i, t) in self.tabs.iter().enumerate() {
+                            let name = format!("{}{}", t.name(), if t.buf.dirty() { "  (unsaved)" } else { "" });
+                            if ui.selectable_label(i == self.active, name).clicked() { go = Some(i); ui.close() }
+                        }
+                    });
+                });
+            });
+        }
+        if let Some((a, b)) = shift {
+            let front = self.tabs[self.active].id;
+            self.tabs.swap(a, b);
+            self.active = self.tab_by(front).unwrap_or(0);
+            ctx.request_repaint();
+        }
+        self.strip = room;
         if let Some(i) = go { self.switch(i) }
         if let Some(i) = close { self.close(i) }
+        if let Some(id) = only { self.close_others(id) }
+    }
+    /// Close every other tab; ones with unsaved work stay.
+    fn close_others(&mut self, id: u64) {
+        let ids: Vec<u64> = self.tabs.iter().filter(|t| t.id != id && !t.buf.dirty()).map(|t| t.id).collect();
+        for x in ids {
+            if let Some(i) = self.tab_by(x) { self.drop_tab(i) }
+        }
+        if let Some(i) = self.tab_by(id) { self.switch(i) }
+        if self.tabs.len() > 1 { self.say("Files with unsaved changes were left open") }
     }
     fn side_bar(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
@@ -1642,6 +1957,30 @@ impl App {
             }
         }
         if let Some(c) = cmd { self.exec(c) }
+    }
+    /// A file being dragged out of the tree: show it under the pointer and open it where it is dropped.
+    fn dragging(&mut self, ctx: &egui::Context) {
+        let Some(p) = egui::DragAndDrop::payload::<PathBuf>(ctx) else { return };
+        let Some(at) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+        let th = self.theme;
+        let over = self.text_rect.contains(at) || self.strip.contains(at);
+        if ctx.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            if over && !self.covered() {
+                self.open(&p);
+            }
+            return;
+        }
+        ctx.set_cursor_icon(if over { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
+        let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragging")));
+        if over {
+            let r = if self.strip.contains(at) { self.strip } else { self.text_rect };
+            top.rect(r.shrink(1.0), 10.0, th.accent.gamma_multiply(0.08), egui::Stroke::new(2.0, th.accent), egui::StrokeKind::Inside);
+        }
+        let g = top.layout_no_wrap(p.file_name().unwrap_or_default().to_string_lossy().to_string(), egui::FontId::proportional(13.5), th.text);
+        let r = egui::Rect::from_min_size(at + egui::vec2(14.0, 10.0), g.size() + egui::vec2(20.0, 10.0));
+        top.rect(r, 6.0, th.panel, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+        top.galley(r.min + egui::vec2(10.0, 5.0), g, th.text);
     }
     /// What an empty new file shows until something is typed.
     pub fn start_screen(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -1810,7 +2149,9 @@ impl App {
                     ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new("Press Run or F5. Your program's output appears here, and you can type its input here too.").color(th.dim)) });
                     return;
                 }
-                if let Some(line) = t.show(ui, egui::Id::unique(if run { "run-term" } else { "shell-term" }), th, size, focus) {
+                let shown = t.show(ui, egui::Id::unique(if run { "run-term" } else { "shell-term" }), th, size, focus);
+                if run && std::mem::take(&mut t.leave) { self.focus_editor = true }
+                if let Some(line) = shown {
                     // A click on "file.c:3:5: error: ..." goes to that place.
                     if let Some(p) = toolchain::parse_problems(&line).pop() {
                         to = Some((Some(p.file), p.line.max(1) - 1, p.col.saturating_sub(1)));
@@ -1849,7 +2190,7 @@ impl App {
         }
     }
     fn settings_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_settings;
+        let mut open = self.show_settings && !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut restart = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(RichText::new("Theme").color(self.theme.accent));
@@ -1908,6 +2249,7 @@ impl App {
             if self.settings.clangd && ui.button("Restart clangd").clicked() { restart = true }
         });
         self.show_settings = open;
+        if !open { self.focus_editor = true }
         if restart {
             self.tc = toolchain::find(Some(&self.settings.compiler_dir));
             self.clangd = toolchain::find_clangd();
@@ -1937,6 +2279,7 @@ impl App {
         }
         let Some(m) = self.modal.clone() else { return };
         let mut done = false;
+        let mut recheck = false;
         let r = egui::Modal::new(egui::Id::unique("modal")).frame(card(self.theme).fill(self.theme.panel).shadow(shadow()).inner_margin(egui::Margin::same(18))).show(ctx, |ui| {
             ui.set_max_width(440.0);
             match &m {
@@ -1978,9 +2321,10 @@ impl App {
                     ui.label(format!("{} was changed by another program, and you have unsaved changes here.", self.tabs[i].name()));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Keep mine").clicked() { done = true }
+                        if ui.button("Keep mine").on_hover_text("Save again to replace the other version").clicked() { done = true; recheck = true }
                         if ui.button("Load the other version").clicked() {
                             done = true;
+                            recheck = true;
                             if let Some(Ok((t, l))) = self.tabs[i].path.as_deref().map(store::read_text) { self.reload(i, &t, l) }
                         }
                     });
@@ -1993,6 +2337,7 @@ impl App {
             if matches!((&self.modal, &m), (Some(Modal::Message(a)), Modal::Message(b)) if a == b) || !matches!(self.modal, Some(Modal::Message(_))) {
                 self.modal = None;
             }
+            if recheck { self.check_disk() }
             self.focus_editor = true;
         }
     }
@@ -2000,7 +2345,7 @@ impl App {
         self.modal_open() || self.show_settings
     }
     pub fn modal_open(&self) -> bool {
-        self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some()
+        self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some() || self.rename.is_some()
     }
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
@@ -2055,7 +2400,7 @@ pub fn shadow() -> egui::Shadow {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
-    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Definition, Back, Find, Replace, Line,
+    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Definition, Back, Find, Replace, Line,
     Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment,
 }
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -2065,6 +2410,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Switch between Fast (-O3) and Debug", "", Cmd::Mode),
     ("Open terminal", "Ctrl+`", Cmd::Terminal),
     ("Show problems", "Ctrl+Shift+M", Cmd::Problems),
+    ("Format code", "Ctrl+Shift+I", Cmd::Format),
+    ("Rename a variable or function", "F2", Cmd::Rename),
     ("Go to definition", "F12", Cmd::Definition),
     ("Go back", "Alt+Left", Cmd::Back),
     ("Go to line", "Ctrl+G", Cmd::Line),
@@ -2157,6 +2504,7 @@ impl App {
             egui::Panel::top("find").show_separator_line(false).frame(bare(10, 10, 0, 6)).show(ui, |ui| self.find_bar(ui));
         }
         egui::CentralPanel::no_frame().frame(bare(4, 10, 0, 0)).show(ui, |ui| self.editor(ui));
+        self.dragging(&ctx);
         self.ask();
         if self.show_settings {
             self.settings_window(&ctx);
@@ -2164,6 +2512,7 @@ impl App {
         self.modals(&ctx);
         self.palette_window(&ctx);
         self.making_window(&ctx);
+        self.rename_window(&ctx);
 
         let t = &self.tabs[self.active];
         let title = format!("{}{} - Kasi", if t.buf.dirty() { "• " } else { "" }, t.name());

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh,
+    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh, Left, Right, Down,
 }
 /// Icons are drawn from lines, so they stay sharp at every size and follow the theme.
 pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
@@ -76,6 +76,9 @@ pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
             l(&[(0.0, -0.1), (0.0, 0.12)]);
             p.circle_filled(at(0.0, 0.24), s * 0.06, col);
         }
+        Icon::Left => l(&[(0.14, -0.3), (-0.16, 0.0), (0.14, 0.3)]),
+        Icon::Right => l(&[(-0.14, -0.3), (0.16, 0.0), (-0.14, 0.3)]),
+        Icon::Down => l(&[(-0.3, -0.14), (0.0, 0.16), (0.3, -0.14)]),
         Icon::Refresh => {
             let pts = (0..=20).map(|k| { let a = -0.5 + k as f32 * 0.27; at(0.34 * a.cos(), 0.34 * a.sin()) }).collect();
             p.line(pts, st);
@@ -162,6 +165,8 @@ impl Tree {
     }
     fn list(&mut self, dir: &Path) -> &Vec<(PathBuf, String, bool)> {
         self.cache.entry(dir.to_path_buf()).or_insert_with(|| {
+            // Shared by all folders on this level, so even a huge disk is listed at once.
+            let mut budget = 6000;
             let mut v: Vec<_> = std::fs::read_dir(dir)
                 .into_iter()
                 .flatten()
@@ -171,7 +176,7 @@ impl Tree {
                     let n = e.file_name().to_string_lossy().to_string();
                     let d = e.path().is_dir();
                     // Only files Kasi opens, and folders that hold some.
-                    let show = !n.starts_with('.') && if d { store::worth_showing(&e.path(), &mut 3000) } else { store::allowed(&e.path()) };
+                    let show = !n.starts_with('.') && if d { store::worth_showing(&e.path(), &mut budget) } else { store::allowed(&e.path()) };
                     show.then(|| (e.path(), n, d))
                 })
                 .collect();
@@ -196,7 +201,12 @@ impl Tree {
         ui.spacing_mut().item_spacing.y = 1.0;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, 25.0, rows.len(), |ui, range| {
             for (path, name, dir, depth) in &rows[range] {
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click());
+                let sense = if *dir { Sense::click() } else { Sense::click_and_drag() };
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), sense);
+                if !*dir {
+                    // Can be dropped on the text or the tabs.
+                    resp.dnd_set_drag_payload(path.clone());
+                }
                 let on = active == Some(path);
                 let p = ui.painter();
                 if on || resp.hovered() {

@@ -761,6 +761,30 @@ impl Buffer {
         });
     }
 
+    pub fn uses_tabs(&self) -> bool {
+        self.unit() == "\t"
+    }
+    /// Change the text to `new` by replacing only the part that differs. The caret keeps its line.
+    pub fn replace_middle(&mut self, new: &str) {
+        let (old, new): (Vec<char>, Vec<char>) = (self.rope.chars().collect(), new.chars().collect());
+        let a = old.iter().zip(&new).take_while(|(x, y)| x == y).count();
+        let room = old.len().min(new.len()) - a;
+        let z = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+        // Count what is written before the caret, spaces aside, and find that same spot again.
+        let head = self.sel.head;
+        let n = old[..head].iter().filter(|c| !c.is_whitespace()).count();
+        self.group(|me| {
+            me.edit(a, old.len() - z, &new[a..new.len() - z].iter().collect::<String>());
+            let mut left = n;
+            let mut p = 0;
+            while left > 0 && p < new.len() {
+                left -= usize::from(!new[p].is_whitespace());
+                p += 1;
+            }
+            me.set_sel(Sel::at(p));
+        });
+    }
+
     // ---- find ----
     pub fn find_all(&self, needle: &str, case: bool, word: bool) -> Vec<(usize, usize)> {
         if needle.is_empty() {

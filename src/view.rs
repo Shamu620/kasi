@@ -104,8 +104,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
         let id = Id::unique("editor");
+        self.text_rect = rect;
         let resp = ui.interact(rect, id, Sense::click_and_drag());
-        let blocked = self.modal_open();
+        // Settings count too: typing must not reach the code behind them.
+        let blocked = self.covered();
         if std::mem::take(&mut self.focus_editor) && !blocked {
             resp.request_focus();
         }
@@ -137,6 +139,11 @@ impl App {
             return;
         }
         self.mouse(ui, &resp, &mut g, rect);
+        resp.context_menu(|ui| self.edit_menu(ui));
+        if i != self.active {
+            ctx.request_repaint();
+            return;
+        }
 
         // Keep the caret in view when something moved it, then keep the scroll within the file.
         let t = &mut self.tabs[i];
@@ -386,6 +393,18 @@ impl App {
             }
             return;
         }
+        if resp.secondary_clicked() {
+            // Right-click acts on the word under the pointer, unless it is on the selection.
+            let p = g.pos(ui, b, at);
+            if p < b.sel.start() || p > b.sel.end() || b.sel.is_empty() {
+                b.move_to(p, false);
+            }
+            self.popup = None;
+            self.sig = None;
+            self.hover = None;
+            self.check_stops();
+            return;
+        }
         if resp.triple_clicked() {
             let l = b.line_of(g.pos(ui, b, at));
             b.select_line(l);
@@ -416,7 +435,7 @@ impl App {
         let on_text = inside && at.y < g.y(line) + g.lh && at.x <= g.x(ui, b, b.line_end(line)) + 2.0;
         // The nearest gap may be after the letter pointed at.
         let p = if p > 0 && on_text && g.x(ui, b, p) > at.x { p - 1 } else { p };
-        if self.covered() || !self.pointing {
+        if self.covered() || !self.pointing || egui::Popup::is_any_open(ctx) || egui::DragAndDrop::has_any_payload(ctx) {
             self.hover = None;
         } else if !on_text {
             if self.hover.as_ref().is_some_and(|h| h.at.distance(at) > 14.0) {
@@ -520,7 +539,8 @@ impl App {
             inner.line(pts, Stroke::new(1.2, c));
             p.circle_filled(pos2(rect.left() + g.cw * 0.6, g.y(l) + g.lh * 0.5), 3.0, c);
         }
-        if focus {
+        // No blinking, and so no work at all, while another window is in front.
+        if focus && ui.input(|i| i.focused) {
             let now = ui.input(|i| i.time);
             let since = now - ui.data_mut(|d| {
                 let s = d.get_temp_mut_or::<(usize, i32, f64)>(Id::unique("blink"), (usize::MAX, 0, now));
@@ -571,7 +591,7 @@ impl App {
             below = caret_y + g.lh + h < rect.bottom() || caret_y - rect.top() < h;
             let y = if below { caret_y + g.lh + 2.0 } else { caret_y - h - 2.0 };
             let x = (x - 30.0).min(rect.right() - w - 14.0).max(rect.left() + 4.0);
-            egui::Area::new(Id::unique("complete")).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain(false).show(ctx, |ui| {
+            let area = egui::Area::new(Id::unique("complete")).order(egui::Order::Foreground).fixed_pos(pos2(x, y)).constrain(false).show(ctx, |ui| {
                 frame.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for k in top..top + rows {
@@ -637,6 +657,22 @@ impl App {
                     ui.painter().with_clip_rect(rc).text(rc.left_center() + vec2(cw * 0.6, 1.0), Align2::LEFT_CENTER, note, FontId::proportional(fs * 0.86), th.dim);
                 });
             });
+            if ctx.rect_contains_pointer(area.response.layer_id, area.response.rect) {
+                // The wheel walks through the list.
+                let d = ctx.input(|i| i.smooth_scroll_delta().y) / rh;
+                let steps = ctx.data_mut(|m| {
+                    let a = m.get_temp_mut_or::<f32>(Id::unique("complete-wheel"), 0.0);
+                    *a += d;
+                    let w = a.trunc();
+                    *a -= w;
+                    w as isize
+                });
+                if steps != 0 {
+                    p.sel = (p.sel as isize - steps).clamp(0, p.list.len() as isize - 1) as usize;
+                    p.chosen = true;
+                    ctx.request_repaint();
+                }
+            }
         }
         if clicked {
             self.accept(true);

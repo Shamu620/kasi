@@ -58,13 +58,17 @@ pub struct Term {
     cols: u16,
     sel: Option<((u16, u16), (u16, u16))>,
     pub title: String,
+    /// Something was typed into the running program.
+    pub used: bool,
+    /// Esc was pressed with nothing running: back to the code.
+    pub leave: bool,
 }
 
 const HISTORY: usize = 2000;
 
 impl Default for Term {
     fn default() -> Self {
-        Term { parser: fresh(24, 100), proc: None, rows: 24, cols: 100, sel: None, title: String::new() }
+        Term { parser: fresh(24, 100), proc: None, rows: 24, cols: 100, sel: None, title: String::new(), used: false, leave: false }
     }
 }
 fn fresh(rows: u16, cols: u16) -> vt100::Parser<Replies> {
@@ -99,6 +103,7 @@ impl Term {
     pub fn start(&mut self, exe: &Path, args: &[&str], dir: &Path, path: &std::ffi::OsStr, wake: impl Fn() + Send + Clone + 'static) -> Result<(), String> {
         self.stop();
         self.sel = None;
+        self.used = false;
         let size = PtySize { rows: self.rows, cols: self.cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new(exe);
@@ -161,6 +166,7 @@ impl Term {
     pub fn send(&mut self, b: &[u8]) {
         if let Some(p) = &self.proc {
             let _ = p.tx.send(b.to_vec());
+            self.used = true;
             self.parser.screen_mut().set_scrollback(0);
         }
     }
@@ -380,6 +386,10 @@ impl Term {
         clicked
     }
     fn input(&mut self, ctx: &egui::Context, e: Event) {
+        if self.proc.is_none() && matches!(e, Event::Key { key: Key::Escape, pressed: true, .. }) {
+            self.leave = true;
+            return;
+        }
         let app = self.parser.screen().application_cursor();
         match e {
             Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) => self.send(t.as_bytes()),

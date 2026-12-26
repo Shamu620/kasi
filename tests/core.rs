@@ -477,3 +477,30 @@ fn only_c_cpp_and_text() {
     assert!(store::worth_showing(&d.join("notes"), &mut 3000));
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn formatting_keeps_four_spaces() {
+    let two = "int f(int a) {\n  if (a) {\n    return 1;\n  }\n  if (a)\n    g();\n  int x = first +\n          second;\n  call(one,\n       two);\n  switch (a) {\n  case 1:\n    break;\n  }\n  int t[] = {\n      1,\n      2,\n  };\n  /* a\n     b */\n}\n#define A \\\n  1\n\nenum E {\n  P,\n  Q\n};";
+    let four = "int f(int a) {\n    if (a) {\n        return 1;\n    }\n    if (a)\n        g();\n    int x = first +\n            second;\n    call(one,\n         two);\n    switch (a) {\n    case 1:\n        break;\n    }\n    int t[] = {\n        1,\n        2,\n    };\n    /* a\n       b */\n}\n#define A \\\n  1\n\nenum E {\n    P,\n    Q\n};";
+    assert_eq!(widen(two, false, false), four);
+    assert!(widen("{\n  a;\n}", false, true).contains("\n\ta;"));
+    let mut b = at("int main(void){\nint a=1;\nreturn a|;}");
+    b.replace_middle("int main(void) {\n    int a = 1;\n    return a;\n}");
+    assert_eq!(show(&b), "int main(void) {\n    int a = 1;\n    return a|;\n}");
+    b.undo();
+    assert_eq!(show(&b), "int main(void){\nint a=1;\nreturn a|;}");
+}
+#[test]
+fn replacing_the_middle_never_corrupts() {
+    let mut r = Rng(41);
+    for _ in 0..3000 {
+        let mut mk = |n: usize| (0..r.n(n)).map(|_| ['a', 'b', ' ', '\n', 'é'][r.n(5)]).collect::<String>();
+        let (x, y) = (mk(12), mk(12));
+        let mut b = Buffer::new(&x);
+        b.set_sel(Sel::at(r.n(b.len() + 1)));
+        b.replace_middle(&y);
+        assert_eq!(b.text(), y);
+        b.undo();
+        assert_eq!(b.text(), x);
+    }
+}

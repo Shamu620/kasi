@@ -265,6 +265,46 @@ fn string_end(line: &[char], mut i: usize, q: char) -> (usize, bool) {
     (line.len(), false)
 }
 
+/// Turn clang-format's 2-space levels into 4 spaces (or tabs), keeping lines that are
+/// lined up under an opening bracket lined up.
+pub fn widen(text: &str, cpp: bool, tabs: bool) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut state = State::Code;
+    // Indent of the line the current statement began on, how much it moved, and open round/square brackets.
+    let (mut begin, mut shift, mut depth) = (0usize, 0usize, 0i32);
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        let (spans, next) = lex(&chars, &state, cpp);
+        let ind = chars.iter().take_while(|c| **c == ' ').count();
+        let rest: String = chars[ind..].iter().collect();
+        let fixed = matches!(state, State::Raw(_) | State::Str(_) | State::Preproc) || rest.starts_with('#');
+        if rest.is_empty() || fixed {
+            out.push(if fixed { line.to_string() } else { String::new() });
+        } else {
+            let inside = matches!(state, State::Block | State::LineComment);
+            // A new statement is at most one level deeper than the last; anything further is a continuation.
+            if !inside && depth == 0 && ind <= begin + 2 {
+                begin = ind;
+                shift = ind;
+            }
+            let n = ind + shift;
+            out.push(if tabs { "\t".repeat(n / 4) + &" ".repeat(n % 4) } else { " ".repeat(n) } + &rest);
+        }
+        if !fixed {
+            for s in spans.iter().filter(|s| s.tok == Tok::Op) {
+                depth += match chars[s.start] {
+                    '(' | '[' => 1,
+                    ')' | ']' => -1,
+                    _ => 0,
+                };
+            }
+            depth = depth.max(0);
+        }
+        state = next;
+    }
+    out.join("\n")
+}
+
 /// Remembers the starting state of every line read so far.
 #[derive(Default)]
 pub struct Lexer {

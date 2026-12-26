@@ -39,6 +39,8 @@ struct Shell {
     /// We asked for the coming redraw; otherwise Windows did, and wants all of it.
     asked: bool,
     error: Option<String>,
+    /// Open as large as it was left.
+    maximize: bool,
 }
 
 pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
@@ -57,6 +59,7 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
         shown: false,
         asked: false,
         error: None,
+        maximize: false,
     };
     el.run_app(&mut s).map_err(|e| e.to_string())?;
     s.error.map_or(Ok(()), Err)
@@ -65,9 +68,11 @@ pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
 impl Shell {
     fn create(&mut self, el: &ActiveEventLoop) -> Result<Live, String> {
         let icon = egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 };
+        let set = crate::store::Settings::load(&crate::store::config_dir());
+        self.maximize = set.maximized;
         let b = egui::ViewportBuilder::default()
             .with_title("Kasi")
-            .with_inner_size([1180.0, 760.0])
+            .with_inner_size(set.size)
             .with_min_inner_size([520.0, 320.0])
             .with_icon(icon)
             .with_drag_and_drop(true)
@@ -140,8 +145,24 @@ impl Shell {
                 self.shown = true;
                 self.full = true;
                 l.window.set_visible(true);
+                if self.maximize {
+                    l.window.set_maximized(true);
+                }
                 l.window.focus_window();
                 l.window.request_redraw();
+            }
+        }
+        if self.shown && l.window.is_minimized() != Some(true) && size.width > 0 {
+            l.app.settings.maximized = l.window.is_maximized();
+            if !l.app.settings.maximized && l.window.fullscreen().is_none() {
+                let k = l.window.scale_factor();
+                l.app.settings.size = [(size.width as f64 / k) as f32, (size.height as f64 / k) as f32];
+            }
+        }
+        if std::mem::take(&mut l.app.paste) {
+            if let Some(t) = l.state.clipboard_text() {
+                l.state.egui_input_mut().events.push(egui::Event::Paste(t));
+                self.due = Some(Instant::now());
             }
         }
         self.asked = false;

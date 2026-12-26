@@ -29,16 +29,20 @@ pub struct Settings {
     pub sidebar: bool,
     pub folder: Option<PathBuf>,
     pub files: Vec<PathBuf>,
+    /// Window size when not maximized, and whether it was maximized.
+    pub size: [f32; 2],
+    pub maximized: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, kind: 0, sidebar: true, folder: None, files: vec![] }
+        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false }
     }
 }
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
         let mut s: Settings = std::fs::read(dir.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         s.font_size = if s.font_size.is_finite() { s.font_size.clamp(8.0, 40.0) } else { 15.0 };
+        s.size = [(s.size[0], 520.0, 7680.0), (s.size[1], 320.0, 4320.0)].map(|(v, a, b)| if v.is_finite() { v.clamp(a, b) } else { 900.0 });
         s
     }
     pub fn save(&self, dir: &Path) {
