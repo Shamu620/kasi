@@ -1,0 +1,35 @@
+name: Build Kasi for Windows
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: python get-clangd.py dist/Kasi/clangd
+      - name: Test (typing, completion, compiling, terminal)
+        shell: bash
+        env:
+          KASI_LIVE: "1"
+        run: |
+          export KASI_CLANGD="$(cygpath -w "$PWD/dist/Kasi/clangd/bin/clangd.exe")"
+          cargo test --release --locked -- --nocapture
+      - run: cargo build --release --locked
+      - shell: bash
+        run: |
+          cp target/release/kasi.exe dist/Kasi/Kasi.exe
+          cp README.md assets/FONT-LICENSES.txt dist/Kasi/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kasi-Windows
+          path: dist
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check every library against the public list of known security problems
+        run: cargo install cargo-audit --locked && cargo audit

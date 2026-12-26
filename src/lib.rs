@@ -1,0 +1,14 @@
+//! Kasi: a fast, light editor for C and C++ only.
+#![forbid(unsafe_code)]
+//! Everything except `app`, `editor` and `theme` is free of UI code, so it can be tested on its own.
+pub mod app;
+pub mod buffer;
+pub mod complete;
+pub mod lsp;
+pub mod syntax;
+pub mod term;
+pub mod theme;
+pub mod toolchain;
+mod ui;
+mod view;
+pub mod store;

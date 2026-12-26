@@ -1,0 +1,2028 @@
+//! The program: open files, clangd, menus, panels and dialogs. The text area itself is in `view`.
+use crate::buffer::{Buffer, Change, Sel};
+use crate::complete::{self, Item, Place, Ranked};
+use crate::lsp::{self, Lsp, Msg};
+use crate::store::{self, Backup, Settings};
+use crate::syntax::Lexer;
+use crate::theme::{self, Theme};
+use crate::term::{self, Term};
+use crate::toolchain::{self, Built, Mode, Toolchain};
+use crate::ui::{self, Icon, Tree};
+use eframe::egui::{self, Key, Modifiers, RichText};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Debug)]
+pub struct Diag {
+    pub start: usize,
+    pub end: usize,
+    pub error: bool,
+    pub text: String,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reveal {
+    No,
+    Near,
+    Center,
+}
+pub struct Tab {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    /// The path clangd knows this file by; unsaved files get a made-up one.
+    lsp_path: PathBuf,
+    pub uri: String,
+    pub cpp: bool,
+    latin1: bool,
+    pub buf: Buffer,
+    pub lx: Lexer,
+    pub diags: Vec<Diag>,
+    /// clangd has fully read this file at least once.
+    parsed: bool,
+    pub scroll: egui::Vec2,
+    pub reveal: Reveal,
+    opened: bool,
+    mtime: Option<SystemTime>,
+    backed_up: i32,
+    changed_at: Instant,
+    pub stops: Vec<Vec<(usize, usize)>>,
+    pub stop: usize,
+}
+impl Tab {
+    pub fn name(&self) -> String {
+        match &self.path {
+            Some(p) => p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            None => self.lsp_path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+        }
+    }
+}
+
+pub struct Popup {
+    pub place: Place,
+    pub start: usize,
+    local: Vec<Item>,
+    server: Vec<Item>,
+    pub list: Vec<Ranked>,
+    pub sel: usize,
+    /// The user moved through the list, so Enter means "take this one".
+    pub chosen: bool,
+    /// Weak guesses only: Enter stays a new line, Tab accepts.
+    pub soft: bool,
+    req: Option<i64>,
+    asked: Option<usize>,
+    complete: bool,
+    guess: bool,
+    want: bool,
+}
+pub struct Sig {
+    /// Before, inside and after the current parameter.
+    pub parts: [String; 3],
+    pub more: usize,
+    pub line: usize,
+}
+pub struct Hover {
+    pub pos: usize,
+    pub at: egui::Pos2,
+    pub since: Instant,
+    pub text: Option<String>,
+    pub asked: bool,
+}
+enum Ask {
+    Complete(u64),
+    Sig(u64),
+    Hover(u64, usize),
+    Goto,
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Panel {
+    Closed,
+    Problems,
+    Run,
+    Shell,
+}
+#[derive(Clone)]
+enum Modal {
+    CloseTab(u64),
+    Quit,
+    Changed(u64),
+    Message(String),
+}
+#[derive(Default)]
+pub struct Find {
+    pub open: bool,
+    replace: bool,
+    pub text: String,
+    with: String,
+    case: bool,
+    word: bool,
+    pub hits: Vec<(usize, usize)>,
+    key: (u64, i32, String, bool, bool),
+    focus: bool,
+}
+enum Job {
+    Save(Backup),
+    Remove(u32, u64),
+    Settings(Box<Settings>),
+}
+
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub settings: Settings,
+    pub theme: &'static Theme,
+    dir: PathBuf,
+    next_id: u64,
+    pub tc: Option<Toolchain>,
+    clangd: Option<PathBuf>,
+    lsp: Option<Lsp>,
+    asks: HashMap<i64, Ask>,
+    crashes: u32,
+    restart_at: Option<Instant>,
+    pub popup: Option<Popup>,
+    pub sig: Option<Sig>,
+    pub want_sig: bool,
+    pub hover: Option<Hover>,
+    pub find: Find,
+    goto: Option<String>,
+    recent: Vec<String>,
+    panel: Panel,
+    problems: Vec<toolchain::Problem>,
+    building: Option<(Receiver<Built>, bool)>,
+    run: Term,
+    shell: Term,
+    focus_term: bool,
+    tree: Tree,
+    palette: Option<(String, usize)>,
+    modal: Option<Modal>,
+    show_settings: bool,
+    status: (String, Instant),
+    stored: Settings,
+    stored_at: Instant,
+    /// The pointer moved since the last key press, so hovering is meant.
+    pub pointing: bool,
+    jobs: Option<Sender<Job>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    mem: Arc<(AtomicU64, AtomicU64, AtomicU32)>,
+    quitting: bool,
+    pub ctx: egui::Context,
+    title: String,
+    pub back: Vec<(PathBuf, usize)>,
+    /// Text sizes passed through while zooming leave glyphs behind; drop them once it settles.
+    zoomed: Option<Instant>,
+    was_focused: bool,
+    away_since: Option<Instant>,
+    asleep: bool,
+    pub focus_editor: bool,
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> App {
+        let dir = store::config_dir();
+        let settings = Settings::load(&dir);
+        let th = theme::by_name(&settings.theme);
+        theme::apply_font(ctx, &settings.font);
+        theme::apply(ctx, th);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+
+        // One background thread writes backups in order, so typing never waits for the disk.
+        let (jtx, jrx) = channel::<Job>();
+        let jdir = dir.clone();
+        let worker = std::thread::spawn(move || {
+            for j in jrx {
+                match j {
+                    Job::Save(b) => b.save(&jdir),
+                    Job::Remove(pid, id) => Backup::remove(&jdir, pid, id),
+                    Job::Settings(s) => s.save(&jdir),
+                }
+            }
+        });
+        let mem: Arc<(AtomicU64, AtomicU64, AtomicU32)> = Default::default();
+        {
+            let (mem, ctx) = (Arc::downgrade(&mem), ctx.clone());
+            std::thread::spawn(move || {
+                let me = sysinfo::Pid::from_u32(std::process::id());
+                let Ok(mut s) = sysinfo::System::new() else { return };
+                while let Some(m) = mem.upgrade() {
+                    let c = m.2.load(Ordering::Relaxed);
+                    let ids = [me, sysinfo::Pid::from_u32(c)];
+                    s.refresh_processes(sysinfo::ProcessesToUpdate::Some(if c == 0 { &ids[..1] } else { &ids }), true);
+                    let get = |p| s.process(p).map_or(0, |p| p.memory());
+                    let (a, b) = (get(me), if c == 0 { 0 } else { get(ids[1]) });
+                    let old = m.0.swap(a, Ordering::Relaxed) + m.1.swap(b, Ordering::Relaxed);
+                    if old.abs_diff(a + b) > 1 << 20 {
+                        ctx.request_repaint();
+                    }
+                    drop(m);
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+        }
+        let tc = toolchain::find(Some(&settings.compiler_dir));
+        let mut app = App {
+            tabs: vec![],
+            active: 0,
+            theme: th,
+            dir: dir.clone(),
+            next_id: 1,
+            tc,
+            clangd: toolchain::find_clangd(),
+            lsp: None,
+            asks: HashMap::new(),
+            crashes: 0,
+            restart_at: None,
+            popup: None,
+            sig: None,
+            want_sig: false,
+            hover: None,
+            find: Find::default(),
+            goto: None,
+            recent: vec![],
+            panel: Panel::Closed,
+            problems: vec![],
+            building: None,
+            run: Term::default(),
+            shell: Term::default(),
+            focus_term: false,
+            tree: Tree::default(),
+            palette: None,
+            modal: None,
+            show_settings: false,
+            status: (String::new(), Instant::now()),
+            stored: settings.clone(),
+            stored_at: Instant::now(),
+            pointing: false,
+            jobs: Some(jtx),
+            worker: Some(worker),
+            mem,
+            quitting: false,
+            ctx: ctx.clone(),
+            title: String::new(),
+            back: vec![],
+            zoomed: None,
+            was_focused: true,
+            away_since: None,
+            asleep: false,
+            focus_editor: true,
+            settings,
+        };
+        app.tree.set(app.settings.folder.clone().filter(|d| d.is_dir()));
+        app.start_clangd();
+        for p in app.settings.open.clone() {
+            if p.is_file() {
+                app.open(&p);
+            }
+        }
+        app.active = app.settings.active.min(app.tabs.len().saturating_sub(1));
+        app.recover();
+        for f in files {
+            app.open(&std::path::absolute(&f).unwrap_or(f));
+        }
+        if app.tabs.is_empty() {
+            app.new_file(true);
+        }
+        app
+    }
+    fn recover(&mut self) {
+        let mut sys = sysinfo::System::new().ok();
+        let me = std::process::id();
+        let dir = self.dir.clone();
+        let list = Backup::recover(&dir, |pid| {
+            if pid == me {
+                return false;
+            }
+            let p = sysinfo::Pid::from_u32(pid);
+            // If we cannot tell, leave the backup alone.
+            sys.as_mut().is_none_or(|s| sys_alive(s, p))
+        });
+        for b in &list {
+            // Reopen the saved file, then put the unsaved text on top as one undoable change.
+            match &b.path {
+                Some(p) if p.is_file() => {
+                    self.open(p);
+                }
+                _ => {
+                    self.new_file(b.cpp);
+                    let id = self.tabs[self.active].id;
+                    if let Some(p) = &b.path {
+                        self.set_path(id, p.clone());
+                    }
+                }
+            }
+            let i = self.active;
+            if self.tabs[i].buf.text() != b.text {
+                self.tabs[i].buf.replace_all(&b.text);
+                self.tabs[i].buf.mark_unsaved();
+                self.sync(i);
+            }
+            let copy = Backup { pid: me, id: self.tabs[i].id, ..b.clone() };
+            self.job(Job::Save(copy));
+            if b.pid != me {
+                self.job(Job::Remove(b.pid, b.id));
+            }
+        }
+        if !list.is_empty() {
+            self.say(format!("Recovered unsaved work from last time ({} file{})", list.len(), if list.len() == 1 { "" } else { "s" }));
+        }
+    }
+    fn job(&self, j: Job) {
+        if let Some(t) = &self.jobs {
+            let _ = t.send(j);
+        }
+    }
+    pub fn say(&mut self, s: impl Into<String>) {
+        self.status = (s.into(), Instant::now());
+    }
+
+    // ---- files ----
+    fn add(&mut self, path: Option<PathBuf>, text: &str, latin1: bool, cpp: bool) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let lsp_path = path.clone().unwrap_or_else(|| {
+            let ext = if cpp { "cpp" } else { "c" };
+            let n = (1..).find(|n| !self.tabs.iter().any(|t| t.name().starts_with(&format!("untitled-{n}.")))).unwrap();
+            self.dir.join(format!("untitled-{n}.{ext}"))
+        });
+        self.tabs.push(Tab {
+            id,
+            mtime: path.as_deref().and_then(mtime),
+            path,
+            uri: lsp::to_uri(&lsp_path.to_string_lossy()),
+            lsp_path,
+            cpp,
+            latin1,
+            buf: Buffer::new(text),
+            lx: Lexer::default(),
+            diags: vec![],
+            parsed: false,
+            scroll: egui::Vec2::ZERO,
+            reveal: Reveal::No,
+            opened: false,
+            backed_up: 1,
+            changed_at: Instant::now(),
+            stops: vec![],
+            stop: 0,
+        });
+        self.active = self.tabs.len() - 1;
+        self.close_popups();
+        self.lsp_open(self.active);
+        self.focus_editor = true;
+        self.active
+    }
+    pub fn new_file(&mut self, cpp: bool) {
+        self.add(None, "", false, cpp);
+    }
+    pub fn open(&mut self, path: &Path) -> bool {
+        let s = path.to_string_lossy();
+        if let Some(i) = self.tabs.iter().position(|t| t.path.as_ref().is_some_and(|p| lsp::same_path(&p.to_string_lossy(), &s))) {
+            self.switch(i);
+            return true;
+        }
+        match store::read_text(path) {
+            Ok((text, latin1)) => {
+                // The empty file shown at start gives way to the first real one.
+                let blank = self.tabs.len() == 1 && self.tabs[0].path.is_none() && self.tabs[0].buf.is_empty() && !self.tabs[0].buf.dirty();
+                let cpp = toolchain::is_cpp(path);
+                self.add(Some(path.to_path_buf()), &text, latin1, cpp);
+                if blank {
+                    self.drop_tab(0);
+                }
+                self.remember(path);
+                true
+            }
+            Err(e) => {
+                self.modal = Some(Modal::Message(format!("Could not open {}: {e}.", path.display())));
+                false
+            }
+        }
+    }
+    fn remember(&mut self, p: &Path) {
+        self.settings.files.retain(|q| q != p);
+        self.settings.files.insert(0, p.to_path_buf());
+        self.settings.files.truncate(12);
+        if self.tree.root.is_none() {
+            self.tree.set(p.parent().map(Path::to_path_buf));
+        }
+    }
+    fn set_folder(&mut self, d: PathBuf) {
+        self.settings.folder = Some(d.clone());
+        self.settings.sidebar = true;
+        self.tree.set(Some(d));
+    }
+    pub fn switch(&mut self, i: usize) {
+        if i < self.tabs.len() && i != self.active {
+            self.active = i;
+            self.close_popups();
+        }
+        self.focus_editor = true;
+    }
+    fn close_popups(&mut self) {
+        self.popup = None;
+        self.sig = None;
+        self.want_sig = false;
+        self.hover = None;
+    }
+    fn tab_by(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+    fn set_path(&mut self, id: u64, p: PathBuf) {
+        let Some(i) = self.tab_by(id) else { return };
+        self.lsp_close(i);
+        let t = &mut self.tabs[i];
+        t.cpp = toolchain::is_cpp(&p);
+        t.uri = lsp::to_uri(&p.to_string_lossy());
+        t.lsp_path = p.clone();
+        t.path = Some(p);
+        t.lx = Lexer::default();
+        self.lsp_open(i);
+    }
+    /// Save; asks for a name if the file has none. False if it was not saved.
+    fn save(&mut self, i: usize, ask: bool) -> bool {
+        let id = self.tabs[i].id;
+        let path = match self.tabs[i].path.clone().filter(|_| !ask) {
+            Some(p) => p,
+            None => {
+                let mut d = rfd::FileDialog::new().set_title("Save as").set_file_name(self.tabs[i].name());
+                d = if self.tabs[i].cpp {
+                    d.add_filter("C++", &["cpp", "cc", "cxx", "hpp", "h"]).add_filter("C", &["c", "h"])
+                } else {
+                    d.add_filter("C", &["c", "h"]).add_filter("C++", &["cpp", "cc", "cxx", "hpp", "h"])
+                };
+                if let Some(dir) = self.tabs[i].path.as_ref().and_then(|p| p.parent()) {
+                    d = d.set_directory(dir);
+                }
+                let Some(mut p) = d.save_file() else { return false };
+                if p.extension().is_none() {
+                    p.set_extension(if self.tabs[i].cpp { "cpp" } else { "c" });
+                }
+                if self.tabs.iter().any(|t| t.id != id && t.path.as_ref().is_some_and(|q| lsp::same_path(&q.to_string_lossy(), &p.to_string_lossy()))) {
+                    self.modal = Some(Modal::Message("That file is already open in another tab.".into()));
+                    return false;
+                }
+                p
+            }
+        };
+        let bytes = store::encode(&self.tabs[i].buf.disk_text(), self.tabs[i].latin1);
+        if let Err(e) = store::write_atomic(&path, &bytes) {
+            self.modal = Some(Modal::Message(format!("Could not save {}: {e}. Your text is still here.", path.display())));
+            return false;
+        }
+        if self.tabs[i].path.as_ref() != Some(&path) {
+            self.set_path(id, path.clone());
+        }
+        let t = &mut self.tabs[i];
+        t.buf.mark_saved();
+        t.mtime = mtime(&path);
+        let uri = t.uri.clone();
+        self.job(Job::Remove(std::process::id(), id));
+        self.tabs[i].backed_up = self.tabs[i].buf.version;
+        if let Some(l) = &mut self.lsp {
+            l.notify("textDocument/didSave", json!({"textDocument": {"uri": uri}}));
+        }
+        self.remember(&path);
+        self.tree.refresh();
+        self.say(format!("Saved {}", path.display()));
+        true
+    }
+    fn open_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new()
+            .set_title("Open")
+            .add_filter("C and C++", &["c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "inl", "ipp"])
+            .add_filter("All files", &["*"]);
+        if let Some(p) = self.tabs.get(self.active).and_then(|t| t.path.as_ref()).and_then(|p| p.parent()) {
+            d = d.set_directory(p);
+        }
+        for p in d.pick_files().unwrap_or_default() {
+            self.open(&p);
+        }
+    }
+    fn close(&mut self, i: usize) {
+        if self.tabs[i].buf.dirty() && !(self.tabs[i].path.is_none() && self.tabs[i].buf.is_empty()) {
+            self.active = i;
+            self.modal = Some(Modal::CloseTab(self.tabs[i].id));
+        } else {
+            self.drop_tab(i);
+        }
+    }
+    fn drop_tab(&mut self, i: usize) {
+        self.lsp_close(i);
+        self.job(Job::Remove(std::process::id(), self.tabs[i].id));
+        self.tabs.remove(i);
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.close_popups();
+        if self.tabs.is_empty() {
+            self.new_file(true);
+        }
+        self.focus_editor = true;
+    }
+    /// Another program may have changed files while we were in the background.
+    fn check_disk(&mut self) {
+        for i in 0..self.tabs.len() {
+            let Some(p) = self.tabs[i].path.clone() else { continue };
+            let now = mtime(&p);
+            if now.is_none() || now == self.tabs[i].mtime {
+                continue;
+            }
+            self.tabs[i].mtime = now;
+            let Ok((text, latin1)) = store::read_text(&p) else { continue };
+            if text == self.tabs[i].buf.disk_text() {
+                continue;
+            }
+            if self.tabs[i].buf.dirty() {
+                self.modal = Some(Modal::Changed(self.tabs[i].id));
+            } else {
+                self.reload(i, &text, latin1);
+            }
+        }
+    }
+    fn reload(&mut self, i: usize, text: &str, latin1: bool) {
+        self.tabs[i].latin1 = latin1;
+        self.tabs[i].buf.replace_all(text);
+        self.sync(i);
+        self.tabs[i].buf.mark_saved();
+        self.tabs[i].backed_up = self.tabs[i].buf.version;
+        self.job(Job::Remove(std::process::id(), self.tabs[i].id));
+        self.close_popups();
+        let n = self.tabs[i].name();
+        self.say(format!("{n} changed on disk and was reloaded"));
+    }
+
+    // ---- clangd ----
+    fn start_clangd(&mut self) {
+        self.lsp = None;
+        self.asks.clear();
+        self.mem.2.store(0, Ordering::Relaxed);
+        for t in &mut self.tabs {
+            t.opened = false;
+            t.parsed = false;
+            t.diags.clear();
+        }
+        if !self.settings.clangd {
+            return;
+        }
+        let Some(exe) = &self.clangd else { return };
+        // clangd may only run this one compiler, never one named by a downloaded project.
+        let drivers = self.tc.as_ref().map(|t| vec![t.gcc.clone(), t.gxx.clone()]).unwrap_or_default();
+        let ctx = self.ctx.clone();
+        match Lsp::start(exe, &drivers, json!({}), move || ctx.request_repaint()) {
+            Ok(l) => {
+                self.mem.2.store(l.pid(), Ordering::Relaxed);
+                self.lsp = Some(l);
+                for i in 0..self.tabs.len() {
+                    self.lsp_open(i);
+                }
+            }
+            Err(e) => self.say(format!("Could not start clangd: {e}")),
+        }
+    }
+    fn lsp_open(&mut self, i: usize) {
+        let Some(l) = &mut self.lsp else { return };
+        let t = &mut self.tabs[i];
+        if t.opened {
+            return;
+        }
+        t.opened = true;
+        t.parsed = false;
+        t.buf.changes.clear();
+        if !toolchain::has_database(&t.lsp_path) {
+            let p = t.lsp_path.to_string_lossy().to_string();
+            let dir = t.lsp_path.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
+            let cmd = toolchain::command_for(&t.lsp_path, t.cpp, self.tc.as_ref());
+            l.notify("workspace/didChangeConfiguration",
+                json!({"settings": {"compilationDatabaseChanges": {p: {"workingDirectory": dir, "compilationCommand": cmd}}}}));
+        }
+        l.notify("textDocument/didOpen", json!({"textDocument": {
+            "uri": t.uri, "languageId": if t.cpp { "cpp" } else { "c" }, "version": t.buf.version, "text": t.buf.text()}}));
+    }
+    fn lsp_close(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        t.diags.clear();
+        if std::mem::take(&mut t.opened) {
+            if let Some(l) = &mut self.lsp {
+                l.notify("textDocument/didClose", json!({"textDocument": {"uri": t.uri}}));
+            }
+        }
+    }
+    /// Pass edits on to everything that tracks positions. Must run after every edit.
+    pub fn sync(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        let ch: Vec<Change> = std::mem::take(&mut t.buf.changes);
+        if ch.is_empty() {
+            return;
+        }
+        t.changed_at = Instant::now();
+        for c in &ch {
+            t.lx.invalidate(c.start_lc.0);
+            t.diags.retain(|d| !(d.start >= c.start && d.end <= c.old_end && c.old_end > c.start && d.end > d.start));
+            for d in &mut t.diags {
+                (d.start, d.end) = (c.map(d.start, true), c.map(d.end, false));
+                d.end = d.end.max(d.start);
+            }
+            for (k, g) in t.stops.iter_mut().enumerate() {
+                for r in g {
+                    // The stop being typed in grows; the others only move.
+                    let grow = k == t.stop;
+                    r.0 = c.map(r.0, !grow);
+                    r.1 = c.map(r.1, true).max(r.0);
+                }
+            }
+        }
+        if t.opened {
+            if let Some(l) = &mut self.lsp {
+                let list: Vec<Value> = ch
+                    .iter()
+                    .map(|c| json!({"range": {"start": {"line": c.start_lc.0, "character": c.start_lc.1},
+                                               "end": {"line": c.end_lc.0, "character": c.end_lc.1}}, "text": c.text}))
+                    .collect();
+                l.notify("textDocument/didChange", json!({"textDocument": {"uri": t.uri, "version": t.buf.version}, "contentChanges": list}));
+            }
+        }
+        self.hover = None;
+        self.ctx.request_repaint_after(Duration::from_millis(1600));
+    }
+    fn at(&self, i: usize, p: usize) -> Value {
+        let (l, c) = self.tabs[i].buf.lc(p);
+        json!({"textDocument": {"uri": self.tabs[i].uri}, "position": {"line": l, "character": c}})
+    }
+    fn poll(&mut self) {
+        let mut gone = false;
+        let mut msgs = vec![];
+        let mut diags = vec![];
+        if let Some(l) = &self.lsp {
+            while let Ok(m) = l.rx.try_recv() {
+                match m {
+                    Msg::Json(v) => msgs.push(v),
+                    Msg::Diagnostics(d) => diags.push(d),
+                    Msg::Gone => gone = true,
+                }
+            }
+        }
+        for d in diags {
+            self.diagnostics(d);
+        }
+        for m in msgs {
+            self.message(m);
+        }
+        if gone {
+            self.crashes += 1;
+            self.start_none();
+            if self.crashes <= 5 {
+                self.restart_at = Some(Instant::now() + Duration::from_millis(400 * self.crashes as u64));
+                self.say("clangd stopped; restarting it");
+            } else {
+                self.say("clangd keeps stopping. Simple suggestions still work; restart it from Settings");
+            }
+        }
+        if let Some(t) = self.restart_at {
+            if Instant::now() >= t {
+                self.restart_at = None;
+                self.start_clangd();
+            } else {
+                self.ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+    fn start_none(&mut self) {
+        self.lsp = None;
+        self.asks.clear();
+        self.mem.2.store(0, Ordering::Relaxed);
+        for t in &mut self.tabs {
+            t.opened = false;
+        }
+        if let Some(p) = &mut self.popup {
+            p.req = None;
+        }
+    }
+    fn message(&mut self, m: Value) {
+        if let Some(method) = m["method"].as_str() {
+            if m.get("id").is_some() && !method.is_empty() {
+                if let Some(l) = &mut self.lsp {
+                    l.reply_null(&m["id"]);
+                }
+            }
+            return;
+        }
+        let Some(id) = m["id"].as_i64() else { return };
+        if id == 0 {
+            if let Some(l) = &mut self.lsp {
+                l.initialized();
+            }
+            return;
+        }
+        let ok = m.get("error").is_none();
+        let r = &m["result"];
+        match self.asks.remove(&id) {
+            Some(Ask::Complete(tab)) => {
+                let here = self.tabs.get(self.active).is_some_and(|t| t.id == tab);
+                let parsed = self.tabs.get(self.active).is_some_and(|t| t.parsed);
+                let Some(p) = self.popup.as_mut().filter(|p| here && p.req == Some(id)) else { return };
+                p.req = None;
+                if !ok {
+                    return;
+                }
+                let items = complete::from_server(r);
+                p.guess = !parsed && (items.is_empty() || complete::is_guess(&items));
+                // Asked for members but offered namespaces and keywords: clangd did not know the type.
+                let t = &self.tabs[self.active];
+                let lost = matches!(p.place, Place::Member(s) if t.buf.before(s) != Some(':'))
+                    && items.iter().any(|i| matches!(i.kind, complete::Kind::Module | complete::Kind::Keyword));
+                p.server = if lost || complete::is_guess(&items) { vec![] } else { items };
+                p.complete = !r["isIncomplete"].as_bool().unwrap_or(false);
+                self.refilter();
+            }
+            Some(Ask::Sig(tab)) => {
+                if !ok || self.tabs[self.active].id != tab {
+                    return;
+                }
+                self.sig = None;
+                let sigs = r["signatures"].as_array().cloned().unwrap_or_default();
+                if sigs.is_empty() {
+                    return;
+                }
+                let k = (r["activeSignature"].as_u64().unwrap_or(0) as usize).min(sigs.len() - 1);
+                let arg = r["activeParameter"].as_u64().unwrap_or(0) as usize;
+                let active = sigs[k]["parameters"][arg]["label"].as_array().and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize)));
+                let t = &self.tabs[self.active];
+                let label: Vec<char> = sigs[k]["label"].as_str().unwrap_or("").chars().collect();
+                let (a, b) = active.unwrap_or((0, 0));
+                let cut = |x: usize, y: usize| complete::tidy(&label[x.min(label.len())..y.min(label.len()).max(x.min(label.len()))].iter().collect::<String>());
+                self.sig = Some(Sig {
+                    parts: [cut(0, a), cut(a, b), cut(b, usize::MAX)],
+                    more: sigs.len() - 1,
+                    line: t.buf.line_of(t.buf.sel.head),
+                });
+            }
+            Some(Ask::Hover(tab, pos)) => {
+                let text = r["contents"]["value"].as_str().unwrap_or("").trim().to_string();
+                if ok && !text.is_empty() && self.tabs[self.active].id == tab {
+                    if let Some(h) = self.hover.as_mut().filter(|h| h.pos == pos) {
+                        h.text = Some(text.chars().take(1500).collect());
+                    }
+                }
+            }
+            Some(Ask::Goto) => {
+                let loc = if r.is_array() { &r[0] } else { r };
+                let to = loc["uri"].as_str().and_then(lsp::from_uri).zip(complete::range(&loc["range"]));
+                match to {
+                    Some((path, rg)) => {
+                        let t = &self.tabs[self.active];
+                        let from = (t.lsp_path.clone(), t.buf.sel.head);
+                        let same = self.tabs.iter().position(|t| lsp::same_path(&t.lsp_path.to_string_lossy(), &path));
+                        let found = match same {
+                            Some(i) => {
+                                self.switch(i);
+                                true
+                            }
+                            None => self.open(Path::new(&path)),
+                        };
+                        if found {
+                            self.back.push(from);
+                            self.jump(rg[0], rg[1]);
+                        }
+                    }
+                    None => self.say("No definition found"),
+                }
+            }
+            None => {}
+        }
+    }
+    fn diagnostics(&mut self, p: lsp::Diagnostics) {
+        let path = lsp::from_uri(&p.uri).unwrap_or_default();
+        let Some(i) = self.tabs.iter().position(|t| t.uri == p.uri || lsp::same_path(&t.lsp_path.to_string_lossy(), &path)) else { return };
+        let t = &mut self.tabs[i];
+        // Out of date: a newer answer is on its way.
+        if p.version.is_some_and(|v| v != t.buf.version as i64) {
+            t.parsed = true;
+            return;
+        }
+        t.diags = p
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.severity.unwrap_or(1) <= 2)
+            // Often wrong for <iostream> and friends, and never a real problem.
+            .filter(|d| d.code.as_str() != Some("unused-includes"))
+            .map(|d| {
+                let (a, b) = (t.buf.pos(d.range.start.line, d.range.start.character), t.buf.pos(d.range.end.line, d.range.end.character));
+                // Keep only the message itself; clangd appends notes after a blank line.
+                let text = d.message.split("\n\n").next().unwrap_or("").to_string();
+                Diag { start: a, end: b.max(a), error: d.severity.unwrap_or(1) == 1, text }
+            })
+            .collect();
+        t.diags.sort_by_key(|d| d.start);
+        let first = !std::mem::replace(&mut t.parsed, true);
+        if first && i == self.active {
+            if let Some(p) = self.popup.as_mut().filter(|p| p.guess || p.server.is_empty()) {
+                p.want = true;
+            }
+        }
+    }
+
+    // ---- completion ----
+    /// Text or caret changed: open, narrow or close the list. `typed` is the character just typed, if any.
+    pub fn update_popup(&mut self, typed: Option<char>, manual: bool) {
+        let t = &mut self.tabs[self.active];
+        let p = t.buf.sel.head;
+        if !t.buf.sel.is_empty() {
+            self.popup = None;
+            return;
+        }
+        let place = complete::place(&t.buf, &mut t.lx, p, t.cpp);
+        let (start, member) = match place {
+            Place::Word(s) | Place::Directive(s) => (s, false),
+            Place::Member(s) | Place::Include(s) => (s, true),
+            Place::No => {
+                self.popup = None;
+                return;
+            }
+        };
+        let same = self.popup.as_ref().is_some_and(|q| q.start == start && std::mem::discriminant(&q.place) == std::mem::discriminant(&place));
+        if !manual {
+            let word = typed.is_some_and(crate::buffer::is_word);
+            let trigger = member && typed.is_some_and(|c| ".>:<\"/".contains(c)) || (matches!(place, Place::Directive(_)) && typed == Some('#'));
+            if !(word || trigger || same) || (p == start && !member && !trigger) {
+                self.popup = None;
+                return;
+            }
+        }
+        if same && !manual {
+            let len = p - start;
+            let q = self.popup.as_mut().unwrap();
+            if q.asked.is_none_or(|a| len < a) || (!q.complete && q.req.is_none()) {
+                q.want = true;
+            }
+            self.refilter();
+        } else {
+            let local = complete::instant(&t.buf, &mut t.lx, p, t.cpp, &place);
+            self.popup = Some(Popup {
+                place, start, local, server: vec![], list: vec![], sel: 0, chosen: false, soft: false,
+                req: None, asked: None, complete: false, guess: false, want: true,
+            });
+            self.refilter();
+        }
+    }
+    fn refilter(&mut self) {
+        let t = &self.tabs[self.active];
+        let Some(p) = &mut self.popup else { return };
+        let word = t.buf.slice(p.start, t.buf.sel.head);
+        let recent: HashMap<String, u32> = self.recent.iter().enumerate().rev().map(|(i, n)| (n.clone(), i as u32)).collect();
+        use complete::{Kind, Source};
+        let from_server = p.server.iter().any(|i| complete::fuzzy(&word, &i.name).is_some());
+        let include = matches!(p.place, Place::Include(_));
+        // Our std:: names go first, unless something in reach has the same name (your own `count`).
+        let near = |n: &str| p.server.iter().any(|i| i.name == n && !i.insert.contains("::"));
+        let mut all: Vec<Item> = p.local.iter().filter(|i| i.source == Source::Std && !near(&i.name)).cloned().collect();
+        all.extend(p
+            .server
+            .iter()
+            // We bring our own, better-behaved templates for if, for, while...
+            .filter(|i| !(i.snippet && matches!(i.kind, Kind::Snippet | Kind::Keyword)))
+            .cloned());
+        all.extend(p.local.iter().filter(|i| i.source != Source::Std).filter(|i| !from_server || matches!(i.source, Source::Snippet | Source::Postfix) || (i.source == Source::Keyword && !include)).cloned());
+        let keep = p.list.get(p.sel).filter(|_| p.chosen).map(|r| (r.item.name.clone(), r.item.source));
+        p.list = complete::rank(&all, &word, &recent);
+        p.sel = keep.and_then(|k| p.list.iter().position(|r| (r.item.name.clone(), r.item.source) == k)).unwrap_or(0);
+        // The server had its say and knows none of these: they are only words from the file.
+        p.soft = !from_server && p.req.is_none() && !p.want && p.asked.is_some() && !p.guess
+            && p.list.first().is_none_or(|r| r.item.source == Source::Word);
+        if p.list.len() == 1 && p.list[0].item.insert == word {
+            p.list.clear();
+        }
+    }
+    /// Send the questions gathered while handling this frame's input.
+    pub fn ask(&mut self) {
+        let i = self.active;
+        let id = self.tabs[i].id;
+        let head = self.tabs[i].buf.sel.head;
+        if self.popup.as_ref().is_some_and(|p| p.want) {
+            let params = self.at(i, head);
+            let p = self.popup.as_mut().unwrap();
+            p.want = false;
+            if let (Some(l), true) = (&mut self.lsp, self.tabs[i].opened) {
+                if let Some(old) = p.req.take() {
+                    l.cancel(old);
+                }
+                let r = l.request("textDocument/completion", params);
+                p.req = Some(r);
+                p.asked = Some(head - p.start);
+                self.asks.insert(r, Ask::Complete(id));
+            }
+        }
+        if std::mem::take(&mut self.want_sig) {
+            let params = self.at(i, head);
+            if let Some(l) = &mut self.lsp {
+                let r = l.request("textDocument/signatureHelp", params);
+                self.asks.retain(|_, a| !matches!(a, Ask::Sig(_)));
+                self.asks.insert(r, Ask::Sig(id));
+            }
+        }
+        if let Some(h) = self.hover.as_mut().filter(|h| !h.asked && h.since.elapsed() >= Duration::from_millis(450)) {
+            h.asked = true;
+            let pos = h.pos;
+            let params = self.at(i, pos);
+            if let Some(l) = &mut self.lsp {
+                let r = l.request("textDocument/hover", params);
+                self.asks.insert(r, Ask::Hover(id, pos));
+            }
+        }
+    }
+    pub fn accept(&mut self, whole: bool) {
+        let Some(p) = self.popup.take() else { return };
+        let Some(r) = p.list.get(p.sel) else { return };
+        let it = r.item.clone();
+        let i = self.active;
+        self.end_stops();
+        let a = complete::accept(&mut self.tabs[i].buf, &it, p.start, whole);
+        self.sync(i);
+        self.tabs[i].stops = a.stops;
+        self.tabs[i].stop = 0;
+        self.recent.retain(|n| *n != it.name);
+        self.recent.insert(0, it.name.clone());
+        self.recent.truncate(60);
+        self.tabs[i].reveal = Reveal::Near;
+        let b = &self.tabs[i].buf;
+        let caret = b.sel.head;
+        if b.before(caret) == Some('(') {
+            self.want_sig = true;
+        }
+        // "#include <" and "std::" lead straight into the next choice.
+        if it.insert.ends_with("<$0") {
+            self.update_popup(Some('<'), false);
+        }
+    }
+    /// Move to the next (or previous) gap in an inserted template. False if there is none.
+    pub fn next_stop(&mut self, back: bool) -> bool {
+        self.mirror();
+        let t = &mut self.tabs[self.active];
+        if t.stops.is_empty() {
+            return false;
+        }
+        let k = if back { t.stop.checked_sub(1) } else { Some(t.stop + 1) };
+        let Some(k) = k.filter(|k| *k < t.stops.len()) else {
+            t.stops.clear();
+            return false;
+        };
+        t.stop = k;
+        let (a, b) = t.stops[k][0];
+        t.buf.set_sel(Sel { anchor: a, head: b });
+        t.reveal = Reveal::Near;
+        if k + 1 == t.stops.len() {
+            t.stops.clear();
+        }
+        self.popup = None;
+        true
+    }
+    /// Copy the text of a gap to its twins (a class name into its constructor).
+    fn mirror(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        let Some(g) = t.stops.get(t.stop).filter(|g| g.len() > 1).cloned() else { return };
+        let text = t.buf.slice(g[0].0, g[0].1);
+        t.buf.group(|b| {
+            for r in g[1..].iter().rev() {
+                if b.slice(r.0, r.1) != text {
+                    b.edit_keep(r.0, r.1, &text);
+                }
+            }
+        });
+        self.sync(i);
+    }
+    pub fn end_stops(&mut self) {
+        self.mirror();
+        self.tabs[self.active].stops.clear();
+    }
+    /// The caret left the template by some other way.
+    pub fn check_stops(&mut self) {
+        let t = &self.tabs[self.active];
+        if let Some(r) = t.stops.get(t.stop).map(|g| g[0]) {
+            let h = t.buf.sel.head;
+            if h < r.0 || h > r.1 {
+                self.end_stops();
+            }
+        }
+    }
+
+    // ---- moving about ----
+    pub fn jump(&mut self, line: usize, col: usize) {
+        let t = &mut self.tabs[self.active];
+        let p = t.buf.pos(line, col);
+        t.buf.set_sel(Sel::at(p));
+        t.reveal = Reveal::Center;
+        self.close_popups();
+        self.focus_editor = true;
+    }
+    pub fn goto_definition(&mut self) {
+        let i = self.active;
+        let params = self.at(i, self.tabs[i].buf.sel.head);
+        match &mut self.lsp {
+            Some(l) => {
+                let r = l.request("textDocument/definition", params);
+                self.asks.insert(r, Ask::Goto);
+            }
+            None => self.say("Go to definition needs clangd"),
+        }
+    }
+    fn go_back(&mut self) {
+        if let Some((path, pos)) = self.back.pop() {
+            let s = path.to_string_lossy();
+            let i = self.tabs.iter().position(|t| lsp::same_path(&t.lsp_path.to_string_lossy(), &s));
+            let ok = match i {
+                Some(i) => {
+                    self.switch(i);
+                    true
+                }
+                None => path.is_file() && self.open(&path),
+            };
+            if ok {
+                let (l, c) = self.tabs[self.active].buf.lc(pos);
+                self.jump(l, c);
+            }
+        }
+    }
+
+    // ---- build and run ----
+    fn mode(&self) -> Mode {
+        if self.settings.debug { Mode::Debug } else { Mode::Fast }
+    }
+    /// The one button: save, compile, run.
+    fn build(&mut self, run: bool) {
+        if self.building.is_some() {
+            return self.say("Still building");
+        }
+        let i = self.active;
+        let Some(tc) = self.tc.clone() else {
+            self.modal = Some(Modal::Message(
+                "No C or C++ compiler was found. If you have Code::Blocks with MinGW, choose its MinGW folder in Settings.".into(),
+            ));
+            return;
+        };
+        if self.tabs[i].path.as_deref().is_some_and(toolchain::is_header) {
+            return self.say("This is a header. Switch to a .c or .cpp file to run");
+        }
+        if (self.tabs[i].buf.dirty() || self.tabs[i].path.is_none()) && !self.save(i, false) {
+            return;
+        }
+        let (path, cpp, mode) = (self.tabs[i].path.clone().unwrap(), self.tabs[i].cpp, self.mode());
+        self.close_popups();
+        self.run.clear();
+        self.run.title = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = tc.driver(cpp).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        self.run.print(&format!("\x1b[2m> {name} {} {} {}\x1b[0m\r\n", toolchain::flags(cpp).join(" "), toolchain::build_flags(mode).join(" "), self.run.title));
+        self.panel = Panel::Run;
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(toolchain::build(&path, &tc, cpp, mode));
+            ctx.request_repaint();
+        });
+        self.building = Some((rx, run));
+    }
+    fn poll_build(&mut self) {
+        let ctx = self.ctx.clone();
+        if let Some(x) = self.run.poll(&ctx) {
+            let secs = x.time.as_secs_f64();
+            let t = if secs < 1.0 { format!("{:.0} ms", secs * 1000.0) } else { format!("{secs:.2} s") };
+            let how = match &x.signal {
+                Some(s) => s.clone(),
+                None if x.code > 0xFFFF => format!("exit code 0x{:X}", x.code),
+                None => format!("exit code {}", x.code),
+            };
+            let c = if x.code == 0 && x.signal.is_none() { 32 } else { 31 };
+            self.run.print(&format!("\x1b[0m\r\n\x1b[{c}mFinished in {t}, {how}\x1b[0m\r\n"));
+            if let Some(why) = toolchain::explain_exit(x.code, x.signal.as_deref()) {
+                self.run.print(&format!("\x1b[33mThe program stopped because {why}.\x1b[0m\r\n"));
+            }
+            self.focus_editor = true;
+        }
+        if self.shell.poll(&ctx).is_some() {
+            // "exit" closes the panel, as elsewhere.
+            self.shell = Term::default();
+            if self.panel == Panel::Shell {
+                self.panel = Panel::Closed;
+                self.focus_editor = true;
+            }
+        }
+        let Some((rx, run)) = &self.building else { return };
+        let Ok(b) = rx.try_recv() else { return };
+        let run = *run;
+        self.building = None;
+        self.tree.refresh();
+        self.run.print(&term::crlf(&b.output));
+        self.problems = b.problems;
+        let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+        let errors = self.problems.iter().filter(|p| p.error).count();
+        let warnings = self.problems.len() - errors;
+        if !b.ok {
+            let n = if errors > 0 { format!(": {}", plural(errors, "error")) } else { String::new() };
+            self.run.print(&format!("\x1b[31mBuild failed{n}\x1b[0m\r\n\x1b[2mClick a line such as file.c:3:5 to go there.\x1b[0m\r\n"));
+            return self.say(format!("Build failed{n}"));
+        }
+        let w = if warnings > 0 { format!(", {}", plural(warnings, "warning")) } else { String::new() };
+        self.run.print(&format!("\x1b[2mBuilt in {:.2} s{w}\x1b[0m\r\n\r\n", b.ms as f64 / 1000.0));
+        self.say(format!("Built{w}"));
+        if run {
+            let wake = move || ctx.request_repaint();
+            let path = self.tc.as_ref().map(toolchain::path_with).unwrap_or_default();
+            let dir = b.exe.parent().unwrap_or(Path::new(".")).to_path_buf();
+            match self.run.start(&b.exe, &[], &dir, &path, wake) {
+                Ok(()) => self.focus_term = true,
+                Err(e) => self.run.print(&format!("\x1b[31mCould not start it: {}\x1b[0m\r\n", term::crlf(&e))),
+            }
+        }
+    }
+    fn open_shell(&mut self) {
+        self.panel = Panel::Shell;
+        self.focus_term = true;
+        if self.shell.running() {
+            return;
+        }
+        let here = self.tabs[self.active].path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let dir = here.or(self.tree.root.clone()).or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)).unwrap_or(".".into());
+        let ctx = self.ctx.clone();
+        // The compiler we found is on PATH here, so "g++ file.cpp" simply works.
+        let path = toolchain::path_plus(self.tc.as_ref().and_then(|t| t.gcc.parent()));
+        self.shell.clear();
+        if let Err(e) = self.shell.start(&toolchain::shell(), &[], &dir, &path, move || ctx.request_repaint()) {
+            self.shell.print(&format!("Could not start a terminal: {}\r\n", term::crlf(&e)));
+        }
+    }
+    fn toggle_panel(&mut self, p: Panel) {
+        if self.panel == p {
+            self.panel = Panel::Closed;
+            self.focus_editor = true;
+        } else if p == Panel::Shell {
+            self.open_shell();
+        } else {
+            self.panel = p;
+        }
+    }
+
+    // ---- commands ----
+    fn exec(&mut self, c: Cmd) {
+        match c {
+            Cmd::NewCpp => self.new_file(true),
+            Cmd::NewC => self.new_file(false),
+            Cmd::Open => self.open_dialog(),
+            Cmd::OpenFolder => {
+                if let Some(d) = rfd::FileDialog::new().set_title("Open folder").pick_folder() { self.set_folder(d) }
+            }
+            Cmd::Save => { self.save(self.active, false); }
+            Cmd::SaveAs => { self.save(self.active, true); }
+            Cmd::Close => self.close(self.active),
+            Cmd::Run => if self.run.running() { self.run.stop(); self.build(true) } else { self.build(true) },
+            Cmd::Stop => {
+                if self.run.running() {
+                    self.run.stop();
+                    self.run.print("\x1b[0m\r\n\x1b[33mStopped\x1b[0m\r\n");
+                    self.focus_editor = true;
+                }
+            }
+            Cmd::Build => { self.run.stop(); self.build(false) }
+            Cmd::Mode => {
+                self.settings.debug = !self.settings.debug;
+                self.say(if self.settings.debug { "Debug build: no optimizing, easy to step through" } else { "Fast build: -O3, tuned for this computer" });
+            }
+            Cmd::Definition => self.goto_definition(),
+            Cmd::Back => self.go_back(),
+            Cmd::Find => self.open_find(false),
+            Cmd::Replace => self.open_find(true),
+            Cmd::Line => { self.goto = Some(String::new()); self.close_popups() }
+            Cmd::Terminal => self.toggle_panel(Panel::Shell),
+            Cmd::Problems => self.toggle_panel(Panel::Problems),
+            Cmd::Sidebar => self.settings.sidebar = !self.settings.sidebar,
+            Cmd::Settings => self.show_settings = !self.show_settings,
+            Cmd::Palette => { self.palette = Some(Default::default()); self.close_popups() }
+            Cmd::Bigger => self.zoom(1.0),
+            Cmd::Smaller => self.zoom(-1.0),
+            Cmd::NextTheme => {
+                let k = theme::THEMES.iter().position(|t| t.name == self.theme.name).unwrap_or(0);
+                self.set_theme(&theme::THEMES[(k + 1) % theme::THEMES.len()]);
+            }
+            Cmd::Comment => { self.tabs[self.active].buf.toggle_comment(); self.sync(self.active) }
+        }
+    }
+    fn set_theme(&mut self, t: &'static Theme) {
+        self.theme = t;
+        self.settings.theme = t.name.into();
+        theme::apply(&self.ctx, t);
+        self.say(format!("Theme: {}", t.name));
+    }
+    fn palette_window(&mut self, ctx: &egui::Context) {
+        let Some((mut q, mut sel)) = self.palette.take() else { return };
+        let th = self.theme;
+        let mut hits: Vec<(f32, Result<&(&str, &str, Cmd), PathBuf>)> = COMMANDS.iter().filter_map(|c| complete::fuzzy(&q, c.0).map(|f| (f.0, Ok(c)))).collect();
+        for p in &self.settings.files {
+            let n = p.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(f) = complete::fuzzy(&q, &n).filter(|_| !q.is_empty()) { hits.push((f.0, Err(p.clone()))) }
+        }
+        if !q.is_empty() { hits.sort_by(|a, b| b.0.total_cmp(&a.0)) }
+        let (mut run, mut close) = (None, false);
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::ArrowDown) { sel += 1 }
+            if i.consume_key(Modifiers::NONE, Key::ArrowUp) { sel = sel.saturating_sub(1) }
+            if i.consume_key(Modifiers::NONE, Key::Escape) { close = true }
+        });
+        sel = sel.min(hits.len().saturating_sub(1));
+        let w = 520.0;
+        let x = ctx.content_rect().center().x - w * 0.5;
+        let r = egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).fixed_pos([x, 64.0]).show(ctx, |ui| {
+            card(th).fill(th.panel).stroke(egui::Stroke::new(1.0, th.border)).shadow(shadow()).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(w);
+                let e = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Type a command or a recent file").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)));
+                if e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { run = Some(sel) }
+                e.request_focus();
+                if e.changed() { sel = 0 }
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let from = (sel + 1).saturating_sub(11);
+                for (k, h) in hits.iter().enumerate().skip(from).take(11) {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+                    let p = ui.painter();
+                    if k == sel || resp.hovered() { p.rect_filled(r, 6.0, if k == sel { th.sel } else { th.line }) ; }
+                    let f = egui::FontId::proportional(14.0);
+                    let (name, key) = match &h.1 { Ok(c) => (c.0.to_string(), c.1.to_string()), Err(f) => (f.file_name().unwrap_or_default().to_string_lossy().to_string(), "recent file".into()) };
+                    p.text(r.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, name, f, th.text);
+                    p.text(r.right_center() - egui::vec2(10.0, 0.0), egui::Align2::RIGHT_CENTER, key, egui::FontId::proportional(12.0), th.dim);
+                    if resp.clicked() { run = Some(k) }
+                }
+                if hits.is_empty() { ui.label(RichText::new("Nothing matches").color(th.dim)); }
+            });
+        });
+        if r.response.clicked_elsewhere() { close = true }
+        if let Some(k) = run {
+            self.focus_editor = true;
+            match hits.into_iter().nth(k).map(|h| h.1) {
+                Some(Ok(c)) => self.exec(c.2),
+                Some(Err(p)) => { self.open(&p); }
+                None => {}
+            }
+        } else if close {
+            self.focus_editor = true;
+        } else {
+            self.palette = Some((q, sel));
+        }
+    }
+
+    // ---- window ----
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.modal.is_some() {
+            return;
+        }
+        let ctrl = Modifiers::CTRL;
+        let shift = Modifiers::CTRL | Modifiers::SHIFT;
+        // Judge each key by the modifiers held when it was pressed, not by those held now.
+        // AltGr arrives as Ctrl+Alt and types characters, so it never equals a shortcut here.
+        let hit = |m: Modifiers, k: Key| {
+            ctx.input_mut(|i| {
+                let n = i.events.len();
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Key { key, pressed: true, modifiers: h, .. }
+                        if *key == k && (h.ctrl, h.alt, h.shift) == (m.ctrl, m.alt, m.shift))
+                });
+                i.events.len() != n
+            })
+        };
+        let none = Modifiers::NONE;
+        if self.palette.is_some() {
+            return;
+        }
+        let alt = Modifiers::ALT;
+        let mut run = None;
+        for (m, k, c) in [
+            (ctrl, Key::N, Cmd::NewCpp), (shift, Key::N, Cmd::NewC), (ctrl, Key::O, Cmd::Open), (shift, Key::O, Cmd::OpenFolder),
+            (ctrl, Key::S, Cmd::Save), (shift, Key::S, Cmd::SaveAs), (ctrl, Key::W, Cmd::Close),
+            (none, Key::F5, Cmd::Run), (none, Key::F9, Cmd::Run), (Modifiers::SHIFT, Key::F5, Cmd::Stop), (ctrl, Key::F9, Cmd::Build),
+            (none, Key::F12, Cmd::Definition), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
+            (ctrl, Key::G, Cmd::Line), (ctrl, Key::Backtick, Cmd::Terminal), (shift, Key::M, Cmd::Problems), (ctrl, Key::B, Cmd::Sidebar),
+            (ctrl, Key::Comma, Cmd::Settings), (shift, Key::P, Cmd::Palette), (ctrl, Key::Plus, Cmd::Bigger), (ctrl, Key::Equals, Cmd::Bigger),
+            (shift, Key::Plus, Cmd::Bigger), (ctrl, Key::Minus, Cmd::Smaller),
+        ] {
+            if hit(m, k) { run = Some(c) }
+        }
+        if let Some(c) = run { return self.exec(c) }
+        if hit(ctrl, Key::Tab) { self.switch((self.active + 1) % self.tabs.len()) }
+        if hit(shift, Key::Tab) { self.switch((self.active + self.tabs.len() - 1) % self.tabs.len()) }
+        if hit(none, Key::F3) { self.find_next(false) }
+        if hit(Modifiers::SHIFT, Key::F3) { self.find_next(true) }
+        if hit(ctrl, Key::Num0) { self.zoom(15.0 - self.settings.font_size) }
+    }
+    pub fn zoom(&mut self, d: f32) {
+        self.settings.font_size = (self.settings.font_size + d).clamp(8.0, 40.0);
+        self.zoomed = Some(Instant::now());
+        self.ctx.request_repaint_after(Duration::from_millis(750));
+    }
+    fn open_find(&mut self, replace: bool) {
+        let b = &self.tabs[self.active].buf;
+        let s = b.selected();
+        if !s.is_empty() && !s.contains('\n') {
+            self.find.text = s;
+        }
+        self.find.open = true;
+        self.find.replace = replace;
+        self.find.focus = true;
+        self.close_popups();
+    }
+    fn refresh_find(&mut self) {
+        let t = &self.tabs[self.active];
+        let key = (t.id, t.buf.version, self.find.text.clone(), self.find.case, self.find.word);
+        if self.find.key != key {
+            self.find.hits = t.buf.find_all(&self.find.text, self.find.case, self.find.word);
+            self.find.key = key;
+        }
+    }
+    fn find_next(&mut self, back: bool) {
+        self.refresh_find();
+        let sel = self.tabs[self.active].buf.sel;
+        let h = &self.find.hits;
+        let k = if back { h.iter().rev().find(|x| x.1 <= sel.start()).or(h.last()) } else { h.iter().find(|x| x.0 >= sel.end()).or(h.first()) };
+        match k.copied() {
+            Some((a, b)) => {
+                let t = &mut self.tabs[self.active];
+                t.buf.set_sel(Sel { anchor: a, head: b });
+                t.reveal = Reveal::Center;
+            }
+            None if !self.find.text.is_empty() => self.say("Not found"),
+            None => {}
+        }
+    }
+    fn replace(&mut self, all: bool) {
+        self.refresh_find();
+        let with = self.find.with.clone();
+        let hits = self.find.hits.clone();
+        let i = self.active;
+        if all {
+            self.tabs[i].buf.group(|b| {
+                for (s, e) in hits.iter().rev() {
+                    b.edit_keep(*s, *e, &with);
+                }
+            });
+            self.sync(i);
+            return self.say(format!("Replaced {}", hits.len()));
+        }
+        let sel = self.tabs[i].buf.sel;
+        if hits.contains(&(sel.start(), sel.end())) {
+            self.tabs[i].buf.insert(&with);
+            self.sync(i);
+        }
+        self.find_next(false);
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let cmd = std::cell::Cell::new(None);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let b = |ui: &mut egui::Ui, i: Icon, on: bool, tip: &str, c: Cmd| if ui::icon_button(ui, i, on, th, tip).clicked() { cmd.set(Some(c)) };
+            b(ui, Icon::Side, self.settings.sidebar, "Files (Ctrl+B)", Cmd::Sidebar);
+            b(ui, Icon::New, false, "New C++ file (Ctrl+N)\nNew C file: Ctrl+Shift+N", Cmd::NewCpp);
+            b(ui, Icon::Open, false, "Open a file (Ctrl+O)\nOpen a folder: Ctrl+Shift+O", Cmd::Open);
+            b(ui, Icon::Save, false, "Save (Ctrl+S)", Cmd::Save);
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                b(ui, Icon::Gear, self.show_settings, "Settings: themes, fonts, compiler (Ctrl+,)", Cmd::Settings);
+                b(ui, Icon::Palette, false, "All commands (Ctrl+Shift+P)", Cmd::Palette);
+                b(ui, Icon::Terminal, self.panel == Panel::Shell, "Terminal (Ctrl+`)", Cmd::Terminal);
+                b(ui, Icon::Search, self.find.open, "Find (Ctrl+F)\nReplace: Ctrl+H", Cmd::Find);
+                ui.add_space(8.0);
+                let running = self.run.running();
+                let tip = if running { "Stop the program (Shift+F5)" } else { "Save, compile and run this file (F5)" };
+                if ui::run_button(ui, running, self.building.is_some(), th).on_hover_text(tip).clicked() {
+                    cmd.set(Some(if running { Cmd::Stop } else { Cmd::Run }));
+                }
+                ui.add_space(6.0);
+                let fast = !self.settings.debug;
+                let chip = egui::Button::new(RichText::new(if fast { "Fast -O3" } else { "Debug" }).size(12.5).color(if fast { th.string } else { th.warn }))
+                    .corner_radius(8.0).min_size(egui::vec2(0.0, 28.0)).fill(th.bg);
+                if ui.add(chip).on_hover_text("How programs are compiled. Click to switch.\nFast: -O3, tuned for this computer\nDebug: not optimized, easier to debug").clicked() {
+                    cmd.set(Some(Cmd::Mode));
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.tab_strip(ui));
+            });
+        });
+        if let Some(c) = cmd.get() { self.exec(c) }
+    }
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let (mut go, mut close) = (None, None);
+        let active = self.tabs[self.active].id;
+        egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, t) in self.tabs.iter().enumerate() {
+                    let on = i == self.active;
+                    let f = egui::FontId::proportional(13.5);
+                    let name = t.name();
+                    let g = ui.painter().layout_no_wrap(name.clone(), f, if on { th.text } else { th.dim });
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 62.0, 30.0), egui::Sense::click());
+                    let p = ui.painter();
+                    if on {
+                        p.rect(r, 8.0, th.bg, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
+                        p.hline(r.left() + 12.0..=r.right() - 12.0, r.bottom() - 1.5, egui::Stroke::new(2.0, th.accent));
+                    } else if resp.hovered() {
+                        p.rect_filled(r, 8.0, th.line);
+                    }
+                    let (b, bc) = ui::badge(&name, th);
+                    p.text(r.left_center() + egui::vec2(17.0, 0.0), egui::Align2::CENTER_CENTER, b, egui::FontId::monospace(11.5), bc);
+                    let h = g.size().y;
+                    p.galley(r.left_center() + egui::vec2(30.0, -h * 0.5), g, th.text);
+                    let xr = egui::Rect::from_center_size(r.right_center() - egui::vec2(17.0, 0.0), egui::vec2(20.0, 20.0));
+                    let x = ui.interact(xr, ui.scope_id().with(("x", t.id)), egui::Sense::click());
+                    if x.hovered() { ui.painter().rect_filled(xr, 5.0, th.sel); }
+                    // A dot means unsaved; it turns into a cross under the pointer.
+                    if t.buf.dirty() && !x.hovered() {
+                        ui.painter().circle_filled(xr.center(), 4.0, th.accent);
+                    } else if on || resp.hovered() || x.hovered() {
+                        ui::icon(ui.painter(), Icon::Close, xr.center(), 12.0, th.dim);
+                    }
+                    if x.on_hover_text("Close (Ctrl+W)").clicked() { close = Some(i) } else if resp.clicked() { go = Some(i) }
+                    if resp.middle_clicked() { close = Some(i) }
+                    if on && ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or(egui::Id::unique("shown"), 0u64), active) != active) {
+                        resp.scroll_to_me(None);
+                    }
+                    if let Some(p) = &t.path { resp.on_hover_text(p.display().to_string()); }
+                }
+            });
+        });
+        if let Some(i) = go { self.switch(i) }
+        if let Some(i) = close { self.close(i) }
+    }
+    fn side_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let mut cmd = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let name = self.tree.root.as_ref().map_or("Files".into(), |r| r.file_name().unwrap_or(r.as_os_str()).to_string_lossy().to_string());
+            let f = egui::FontId::proportional(14.0);
+            let t = ui::fit(ui.painter(), &name, &f, ui.available_width() - 76.0);
+            ui.add_space(8.0);
+            ui.label(RichText::new(t).font(f).color(th.text)).on_hover_text(self.tree.root.as_ref().map_or(String::new(), |r| r.display().to_string()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::icon_button(ui, Icon::Open, false, th, "Open folder (Ctrl+Shift+O)").clicked() { cmd = Some(Cmd::OpenFolder) }
+                if ui::icon_button(ui, Icon::Refresh, false, th, "Refresh").clicked() { self.tree.refresh() }
+            });
+        });
+        ui.add_space(2.0);
+        if self.tree.root.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.label(RichText::new("Open a folder to see its files here.").color(th.dim));
+                ui.add_space(6.0);
+                if ui.button("Open folder").clicked() { cmd = Some(Cmd::OpenFolder) }
+            });
+        } else {
+            let active = self.tabs[self.active].path.clone();
+            if let Some(p) = self.tree.show(ui, th, active.as_deref()) { self.open(&p); }
+        }
+        if let Some(c) = cmd { self.exec(c) }
+    }
+    /// What an empty new file shows until something is typed.
+    pub fn start_screen(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let th = self.theme;
+        let size = egui::vec2(430.0, 392.0);
+        if rect.width() < size.x + 120.0 || rect.height() < size.y {
+            return;
+        }
+        let r = egui::Rect::from_center_size(rect.center(), size);
+        let mut cmd = None;
+        let mut file = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new("Kasi").size(38.0).color(th.accent));
+            ui.label(RichText::new("C and C++, nothing in the way. Start typing, or:").size(14.5).color(th.dim));
+            ui.add_space(12.0);
+            let row = |ui: &mut egui::Ui, i: Icon, name: &str, key: &str| {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(size.x, 34.0), egui::Sense::click());
+                let p = ui.painter();
+                if resp.hovered() { p.rect_filled(r, 8.0, th.line); }
+                ui::icon(p, i, r.left_center() + egui::vec2(19.0, 0.0), 14.0, th.accent);
+                let f = egui::FontId::proportional(14.5);
+                p.text(r.left_center() + egui::vec2(42.0, 0.0), egui::Align2::LEFT_CENTER, ui::fit(p, name, &f, size.x - 180.0), f, th.text);
+                p.text(r.right_center() - egui::vec2(12.0, 0.0), egui::Align2::RIGHT_CENTER, key, egui::FontId::proportional(12.5), th.dim);
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            };
+            for (i, n, k, c) in [(Icon::Open, "Open a file", "Ctrl+O", Cmd::Open), (Icon::Folder, "Open a folder", "Ctrl+Shift+O", Cmd::OpenFolder),
+                (Icon::New, "New C file", "Ctrl+Shift+N", Cmd::NewC), (Icon::Palette, "All commands", "Ctrl+Shift+P", Cmd::Palette)] {
+                if row(ui, i, n, k) { cmd = Some(c) }
+            }
+            let recent: Vec<_> = self.settings.files.iter().filter(|p| !self.tabs.iter().any(|t| t.path.as_ref() == Some(p))).take(3).cloned().collect();
+            if !recent.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Recent").size(12.5).color(th.dim));
+                for p in recent {
+                    let dir = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy().to_string();
+                    if row(ui, Icon::Play, &p.file_name().unwrap_or_default().to_string_lossy(), &dir) { file = Some(p) }
+                }
+            }
+        });
+        if let Some(c) = cmd { self.exec(c) }
+        if let Some(p) = file { self.open(&p); }
+    }
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        self.refresh_find();
+        let (mut next, mut prev, mut one, mut all) = (false, false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.find.text).hint_text("Find").desired_width(220.0));
+            if std::mem::take(&mut self.find.focus) {
+                r.request_focus();
+            }
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                if ui.input(|i| i.modifiers.shift) { prev = true } else { next = true }
+                r.request_focus();
+            }
+            if self.find.replace {
+                ui.add(egui::TextEdit::singleline(&mut self.find.with).hint_text("Replace with").desired_width(180.0));
+                one = ui.button("Replace").clicked();
+                all = ui.button("Replace all").clicked();
+            }
+            prev |= ui.button("Previous").on_hover_text("Shift+F3").clicked();
+            next |= ui.button("Next").on_hover_text("F3").clicked();
+            ui.checkbox(&mut self.find.case, "Match case");
+            ui.checkbox(&mut self.find.word, "Whole word");
+            ui.label(RichText::new(format!("{} found", self.find.hits.len())).color(self.theme.dim));
+            if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.find.open = false;
+                self.focus_editor = true;
+            }
+        });
+        if next { self.find_next(false) }
+        if prev { self.find_next(true) }
+        if one { self.replace(false) }
+        if all { self.replace(true) }
+    }
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let t = &self.tabs[self.active];
+        let (l, _) = t.buf.lc(t.buf.sel.head);
+        let col = t.buf.visual_col(t.buf.sel.head);
+        let errors = t.diags.iter().filter(|d| d.error).count();
+        let warns = t.diags.len() - errors;
+        let (server, sc) = match (&self.lsp, self.settings.clangd, &self.clangd) {
+            (Some(l), ..) if !l.ready => ("Starting clangd", th.warn),
+            (Some(_), ..) if !t.parsed => ("Reading file", th.warn),
+            (Some(_), ..) => ("Ready", th.string),
+            (None, false, _) => ("Light mode", th.dim),
+            _ if self.asleep => ("clangd asleep", th.dim),
+            (None, true, None) => ("clangd not found", th.error),
+            _ => ("clangd stopped", th.error),
+        };
+        let sel = t.buf.sel.end() - t.buf.sel.start();
+        let lang = if t.cpp { "C++17" } else { "C17" };
+        let eol = if t.buf.crlf { "CRLF" } else { "LF" };
+        let mb = |x: &AtomicU64| x.load(Ordering::Relaxed) / (1 << 20);
+        let (a, b) = (mb(&self.mem.0), mb(&self.mem.1));
+        let mem = if self.lsp.is_some() { format!("{a} MB + {b} MB") } else { format!("{a} MB") };
+        ui.horizontal(|ui| {
+            ui.set_height(20.0);
+            ui.add_space(4.0);
+            let text = match (errors, warns) {
+                (0, 0) => "No problems".into(),
+                _ => format!("{errors} error{}, {warns} warning{}", if errors == 1 { "" } else { "s" }, if warns == 1 { "" } else { "s" }),
+            };
+            let c = if errors > 0 { th.error } else if warns > 0 { th.warn } else { th.dim };
+            if ui.add(egui::Label::new(RichText::new(text).color(c).size(12.5)).selectable(false).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show problems (Ctrl+Shift+M)").clicked() {
+                self.toggle_panel(Panel::Problems);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.add_space(4.0);
+                let s = |ui: &mut egui::Ui, t: &str| ui.add(egui::Label::new(RichText::new(t).color(th.dim).size(12.5)).selectable(false));
+                s(ui, &mem).on_hover_text("Memory: the editor + clangd");
+                let r = s(ui, server);
+                ui.painter().circle_filled(r.rect.left_center() - egui::vec2(8.0, 0.0), 3.0, sc);
+                ui.add_space(2.0);
+                s(ui, &format!("{lang}  {eol}"));
+                s(ui, &format!("Line {}, column {}{}", l + 1, col + 1, if sel > 0 { format!(" ({sel} selected)") } else { String::new() }));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add_space(16.0);
+                    if self.status.1.elapsed() < Duration::from_secs(8) {
+                        ui.add(egui::Label::new(RichText::new(&self.status.0).size(12.5)).truncate());
+                    } else if self.tc.is_none() {
+                        ui.add(egui::Label::new(RichText::new("No compiler found. Choose one in Settings").color(th.warn).size(12.5)).truncate());
+                    }
+                });
+            });
+        });
+    }
+    fn bottom(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let mut to: Option<(Option<String>, usize, usize)> = None;
+        let mut cmd = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add_space(4.0);
+            let n = self.tabs[self.active].diags.len();
+            for (p, name) in [(Panel::Run, "Run".to_string()), (Panel::Shell, "Terminal".into()), (Panel::Problems, if n > 0 { format!("Problems  {n}") } else { "Problems".into() })] {
+                let on = self.panel == p;
+                let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), if on { th.text } else { th.dim });
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 22.0, 28.0), egui::Sense::click());
+                if on || resp.hovered() { ui.painter().rect_filled(r, 7.0, if on { th.sel } else { th.line }); }
+                let h = g.size().y;
+                ui.painter().galley(r.left_center() + egui::vec2(11.0, -h * 0.5), g, th.text);
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                    if p == Panel::Shell { self.open_shell() } else { self.panel = p }
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::icon_button(ui, Icon::Close, false, th, "Hide").clicked() { self.panel = Panel::Closed; self.focus_editor = true }
+                if self.panel == Panel::Run && self.run.running() && ui::icon_button(ui, Icon::Stop, false, th, "Stop (Shift+F5)").clicked() { cmd = Some(Cmd::Stop) }
+                if self.panel == Panel::Shell && ui::icon_button(ui, Icon::Clear, false, th, "Restart the terminal").clicked() { self.shell.clear(); self.open_shell() }
+            });
+        });
+        let size = (self.settings.font_size * 0.92).max(9.0);
+        let focus = std::mem::take(&mut self.focus_term) && !self.modal_open();
+        match self.panel {
+            Panel::Run | Panel::Shell => {
+                let run = self.panel == Panel::Run;
+                let t = if run { &mut self.run } else { &mut self.shell };
+                if run && !t.running() && t.text().trim().is_empty() {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new("Press Run or F5. Your program's output appears here, and you can type its input here too.").color(th.dim)) });
+                    return;
+                }
+                if let Some(line) = t.show(ui, egui::Id::unique(if run { "run-term" } else { "shell-term" }), th, size, focus) {
+                    // A click on "file.c:3:5: error: ..." goes to that place.
+                    if let Some(p) = toolchain::parse_problems(&line).pop() {
+                        to = Some((Some(p.file), p.line.max(1) - 1, p.col.saturating_sub(1)));
+                    }
+                }
+            }
+            _ => {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let t = &self.tabs[self.active];
+                    let mut rows: Vec<(bool, Option<String>, usize, usize, &str)> = t.diags.iter().map(|d| { let (l, c) = t.buf.lc(d.start); (d.error, None, l, c, d.text.as_str()) }).collect();
+                    if self.lsp.is_none() {
+                        // Without clangd, the last build is what we know.
+                        rows.extend(self.problems.iter().map(|p| (p.error, Some(p.file.clone()), p.line.max(1) - 1, p.col.saturating_sub(1), p.text.as_str())));
+                    }
+                    if rows.is_empty() {
+                        ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new("No problems found in this file.").color(th.dim)) });
+                    }
+                    rows.sort_by_key(|r| (!r.0, r.2));
+                    for (error, file, l, c, text) in rows {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                        let p = ui.painter();
+                        if resp.hovered() { p.rect_filled(r.shrink2(egui::vec2(6.0, 0.0)), 6.0, th.line); }
+                        ui::icon(p, Icon::Problems, r.left_center() + egui::vec2(20.0, 0.0), 13.0, if error { th.error } else { th.warn });
+                        let f = egui::FontId::proportional(13.0);
+                        p.text(r.left_center() + egui::vec2(36.0, 0.0), egui::Align2::LEFT_CENTER, ui::fit(p, text.lines().next().unwrap_or(""), &f, r.width() - 130.0), f.clone(), th.text);
+                        p.text(r.right_center() - egui::vec2(16.0, 0.0), egui::Align2::RIGHT_CENTER, format!("line {}", l + 1), f, th.dim);
+                        if resp.on_hover_text(text).clicked() { to = Some((file, l, c)) }
+                    }
+                });
+            }
+        }
+        if let Some(c) = cmd { self.exec(c) }
+        if let Some((file, l, c)) = to {
+            if file.is_none_or(|f| self.open(Path::new(&f))) { self.jump(l, c) }
+        }
+    }
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        let mut restart = false;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(RichText::new("Theme").color(self.theme.accent));
+            egui::Grid::new("themes").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                for (k, t) in theme::THEMES.iter().enumerate() {
+                    let on = t.name == self.theme.name;
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(216.0, 34.0), egui::Sense::click());
+                    let p = ui.painter();
+                    let edge = if on || resp.hovered() { self.theme.accent } else { t.border };
+                    p.rect(r, 5.0, t.bg, egui::Stroke::new(if on { 2.0 } else { 1.0 }, edge), egui::StrokeKind::Inside);
+                    p.text(r.left_center() + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.0), t.text);
+                    for (j, c) in [t.keyword, t.types, t.func, t.string, t.number].into_iter().enumerate() {
+                        p.circle_filled(r.right_center() - egui::vec2(12.0 + 13.0 * j as f32, 0.0), 4.0, c);
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.set_theme(t);
+                    }
+                    if k % 2 == 1 { ui.end_row() }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Font").color(self.theme.accent));
+            ui.horizontal(|ui| {
+                let before = self.settings.font.clone();
+                egui::ComboBox::from_id_salt("font").width(200.0).selected_text(before.clone()).show_ui(ui, |ui| {
+                    for (n, _) in theme::FONTS {
+                        ui.selectable_value(&mut self.settings.font, n.to_string(), *n);
+                    }
+                });
+                if self.settings.font != before { theme::apply_font(ctx, &self.settings.font) }
+                ui.add(egui::Slider::new(&mut self.settings.font_size, 8.0..=40.0).step_by(1.0).suffix(" pt")).changed().then(|| self.zoomed = Some(Instant::now()));
+            });
+            ui.label(RichText::new("int main(void) { return 0Oo1lI; } // -> != ==").monospace().size(self.settings.font_size.min(20.0)));
+            ui.add_space(6.0);
+            ui.label(RichText::new("Compiler").color(self.theme.accent));
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.settings.debug, false, "Fast (-O3)").on_hover_text("Every optimization, tuned for this computer");
+                ui.selectable_value(&mut self.settings.debug, true, "Debug").on_hover_text("No optimization, easier to debug");
+            });
+            ui.label(match &self.tc { Some(t) => t.gxx.display().to_string(), None => "None found".into() });
+            ui.horizontal(|ui| {
+                if ui.button("Choose folder").on_hover_text("The folder that holds g++, such as CodeBlocks\\MinGW").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().set_title("Folder with g++").pick_folder() {
+                        self.settings.compiler_dir = d.display().to_string();
+                        restart = true;
+                    }
+                }
+                if !self.settings.compiler_dir.is_empty() && ui.button("Find automatically").clicked() {
+                    self.settings.compiler_dir.clear();
+                    restart = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Smart completion").color(self.theme.accent));
+            restart |= ui.checkbox(&mut self.settings.clangd, "Use clangd (off = light mode, least memory)").changed();
+            if self.settings.clangd && ui.button("Restart clangd").clicked() { restart = true }
+        });
+        self.show_settings = open;
+        if restart {
+            self.tc = toolchain::find(Some(&self.settings.compiler_dir));
+            self.clangd = toolchain::find_clangd();
+            self.crashes = 0;
+            self.start_clangd();
+        }
+    }
+    fn modals(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &mut self.goto {
+            let mut done = false;
+            let mut line = None;
+            let n = self.tabs[self.active].buf.lines();
+            egui::Window::new("Go to line").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 90.0]).show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(s).hint_text(format!("1 to {n}")).desired_width(180.0));
+                if r.lost_focus() {
+                    done = true;
+                    if ui.input(|i| i.key_pressed(Key::Enter)) { line = s.trim().parse::<usize>().ok() }
+                } else {
+                    r.request_focus();
+                }
+            });
+            if done {
+                self.goto = None;
+                self.focus_editor = true;
+            }
+            if let Some(l) = line { self.jump(l.clamp(1, n) - 1, 0) }
+        }
+        let Some(m) = self.modal.clone() else { return };
+        let mut done = false;
+        let r = egui::Modal::new(egui::Id::unique("modal")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            match &m {
+                Modal::Message(t) => {
+                    ui.label(t);
+                    ui.add_space(8.0);
+                    done = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                }
+                Modal::CloseTab(id) => {
+                    let Some(i) = self.tab_by(*id) else { done = true; return };
+                    ui.label(format!("Save changes to {}?", self.tabs[i].name()));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            done = true;
+                            self.modal = None;
+                            if self.save(i, false) { self.drop_tab(i) }
+                        }
+                        if ui.button("Don't save").clicked() { done = true; self.drop_tab(i) }
+                        if ui.button("Cancel").clicked() { done = true }
+                    });
+                }
+                Modal::Quit => {
+                    let names: Vec<String> = self.tabs.iter().filter(|t| t.buf.dirty()).map(|t| t.name()).collect();
+                    ui.label(format!("Save changes before closing? Unsaved: {}", names.join(", ")));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save all").clicked() {
+                            done = true;
+                            self.modal = None;
+                            if (0..self.tabs.len()).all(|i| !self.tabs[i].buf.dirty() || self.save(i, false)) { self.quit(ctx) }
+                        }
+                        if ui.button("Don't save").clicked() { done = true; self.quit(ctx) }
+                        if ui.button("Cancel").clicked() { done = true }
+                    });
+                }
+                Modal::Changed(id) => {
+                    let Some(i) = self.tab_by(*id) else { done = true; return };
+                    ui.label(format!("{} was changed by another program, and you have unsaved changes here.", self.tabs[i].name()));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep mine").clicked() { done = true }
+                        if ui.button("Load the other version").clicked() {
+                            done = true;
+                            if let Some(Ok((t, l))) = self.tabs[i].path.as_deref().map(store::read_text) { self.reload(i, &t, l) }
+                        }
+                    });
+                }
+            }
+        });
+        if r.should_close() { done = true }
+        if done {
+            // A failed save may have put up a new message; leave that one.
+            if matches!((&self.modal, &m), (Some(Modal::Message(a)), Modal::Message(b)) if a == b) || !matches!(self.modal, Some(Modal::Message(_))) {
+                self.modal = None;
+            }
+            self.focus_editor = true;
+        }
+    }
+    pub fn covered(&self) -> bool {
+        self.modal_open() || self.show_settings
+    }
+    pub fn modal_open(&self) -> bool {
+        self.modal.is_some() || self.goto.is_some() || self.palette.is_some()
+    }
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    fn keep_settings(&mut self) {
+        if self.stored_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.stored_at = Instant::now();
+        self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        self.settings.active = self.active;
+        if self.settings != self.stored {
+            self.stored = self.settings.clone();
+            self.job(Job::Settings(Box::new(self.stored.clone())));
+        }
+    }
+    fn backups(&mut self) {
+        let pid = std::process::id();
+        for i in 0..self.tabs.len() {
+            let t = &self.tabs[i];
+            if t.backed_up == t.buf.version || t.changed_at.elapsed() < Duration::from_millis(1500) {
+                continue;
+            }
+            let (v, id) = (t.buf.version, t.id);
+            if t.buf.dirty() {
+                self.job(Job::Save(Backup { pid, id, path: t.path.clone(), cpp: t.cpp, text: t.buf.disk_text() }));
+            } else {
+                self.job(Job::Remove(pid, id));
+            }
+            self.tabs[i].backed_up = v;
+        }
+    }
+}
+
+/// Five minutes; shorter only for tests.
+fn sleep_after() -> Duration {
+    Duration::from_secs(std::env::var("KASI_SLEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+}
+fn sys_alive(sys: &mut sysinfo::System, p: sysinfo::Pid) -> bool {
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), true);
+    // The number may have been reused by an unrelated program.
+    sys.process(p).is_some_and(|p| p.name().to_string_lossy().to_lowercase().contains("kasi"))
+}
+
+pub fn card(th: &Theme) -> egui::Frame {
+    egui::Frame::new().fill(th.bg).corner_radius(10.0).stroke(egui::Stroke::new(1.0, th.border))
+}
+pub fn shadow() -> egui::Shadow {
+    egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: egui::Color32::from_black_alpha(70) }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cmd {
+    NewCpp, NewC, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Definition, Back, Find, Replace, Line,
+    Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment,
+}
+const COMMANDS: &[(&str, &str, Cmd)] = &[
+    ("Run", "F5", Cmd::Run),
+    ("Stop", "Shift+F5", Cmd::Stop),
+    ("Build only", "Ctrl+F9", Cmd::Build),
+    ("Switch between Fast (-O3) and Debug", "", Cmd::Mode),
+    ("Open terminal", "Ctrl+`", Cmd::Terminal),
+    ("Show problems", "Ctrl+Shift+M", Cmd::Problems),
+    ("Go to definition", "F12", Cmd::Definition),
+    ("Go back", "Alt+Left", Cmd::Back),
+    ("Go to line", "Ctrl+G", Cmd::Line),
+    ("Find", "Ctrl+F", Cmd::Find),
+    ("Replace", "Ctrl+H", Cmd::Replace),
+    ("Comment or uncomment", "Ctrl+/", Cmd::Comment),
+    ("New C++ file", "Ctrl+N", Cmd::NewCpp),
+    ("New C file", "Ctrl+Shift+N", Cmd::NewC),
+    ("Open file", "Ctrl+O", Cmd::Open),
+    ("Open folder", "Ctrl+Shift+O", Cmd::OpenFolder),
+    ("Save", "Ctrl+S", Cmd::Save),
+    ("Save as", "Ctrl+Shift+S", Cmd::SaveAs),
+    ("Close file", "Ctrl+W", Cmd::Close),
+    ("Next theme", "", Cmd::NextTheme),
+    ("Settings", "Ctrl+,", Cmd::Settings),
+    ("Show or hide files", "Ctrl+B", Cmd::Sidebar),
+    ("Bigger text", "Ctrl++", Cmd::Bigger),
+    ("Smaller text", "Ctrl+-", Cmd::Smaller),
+];
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+        self.poll_build();
+        self.backups();
+        self.keep_settings();
+        if self.zoomed.is_some_and(|t| t.elapsed() > Duration::from_millis(700)) {
+            self.zoomed = None;
+            theme::apply_font(&ctx, &self.settings.font);
+        }
+        let (focused, dropped, closing) = ctx.input(|i| (i.focused, i.raw.dropped_files.clone(), i.viewport().close_requested()));
+        if focused && !self.was_focused {
+            self.check_disk();
+            self.tree.refresh();
+        }
+        self.was_focused = focused;
+        // Nobody is typing: give clangd's memory back until the window is used again.
+        if focused {
+            self.away_since = None;
+            if std::mem::take(&mut self.asleep) {
+                self.start_clangd();
+            }
+        } else if self.lsp.is_some() {
+            let since = *self.away_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= sleep_after() {
+                self.start_none();
+                self.asleep = true;
+            } else {
+                ctx.request_repaint_after(sleep_after() - since.elapsed() + Duration::from_millis(50));
+            }
+        }
+        for f in dropped {
+            let p = f.path().to_path_buf();
+            if p.is_dir() {
+                self.set_folder(p);
+            } else if p.is_absolute() {
+                self.open(&p);
+            }
+        }
+        if closing && !self.quitting && self.tabs.iter().any(|t| t.buf.dirty() && !(t.path.is_none() && t.buf.is_empty())) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.modal = Some(Modal::Quit);
+        }
+        self.shortcuts(&ctx);
+
+        let th = self.theme;
+        let bare = |l, r, t, b| egui::Frame::new().fill(th.panel).inner_margin(egui::Margin { left: l, right: r, top: t, bottom: b });
+        egui::Panel::top("top").show_separator_line(false).frame(bare(10, 10, 8, 8)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").show_separator_line(false).frame(bare(12, 12, 4, 6)).show(ui, |ui| self.status_bar(ui));
+        if self.settings.sidebar {
+            egui::Panel::left("side").resizable(true).default_size(224.0).size_range(150.0..=460.0).show_separator_line(false).frame(bare(10, 4, 0, 0)).show(ui, |ui| {
+                card(th).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.side_bar(ui)
+                });
+            });
+        }
+        if self.panel != Panel::Closed {
+            egui::Panel::bottom("panel").resizable(true).default_size(230.0).size_range(110.0..=ui.available_height().max(260.0) - 120.0).show_separator_line(false).frame(bare(4, 10, 6, 0)).show(ui, |ui| {
+                card(th).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    self.bottom(ui)
+                });
+            });
+        }
+        if self.find.open {
+            egui::Panel::top("find").show_separator_line(false).frame(bare(10, 10, 0, 6)).show(ui, |ui| self.find_bar(ui));
+        }
+        egui::CentralPanel::no_frame().frame(bare(4, 10, 0, 0)).show(ui, |ui| self.editor(ui));
+        self.ask();
+        if self.show_settings {
+            self.settings_window(&ctx);
+        }
+        self.modals(&ctx);
+        self.palette_window(&ctx);
+
+        let t = &self.tabs[self.active];
+        let title = format!("{}{} - Kasi", if t.buf.dirty() { "• " } else { "" }, t.name());
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        self.settings.active = self.active;
+        // Everything was saved or knowingly discarded.
+        for t in &self.tabs {
+            self.job(Job::Remove(std::process::id(), t.id));
+        }
+        self.job(Job::Settings(Box::new(self.settings.clone())));
+        self.jobs = None;
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        self.lsp = None;
+        self.run.stop();
+        self.shell.stop();
+    }
+}
