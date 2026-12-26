@@ -8,11 +8,11 @@
 
 ## Why Kasi
 
-**Ready in about 2 seconds.** Some heavier editors take 15 to 20 seconds to start on the same laptop, so Kasi opens **up to 10 times faster**. You are writing code while they are still loading.
+**It launches in less tha 1.5 seconds!** Some heavier editors take 15 to 20 seconds to start on the same laptop, so Kasi opens **up to 10 times faster**. You are writing code while they are still loading.
 
 **Lightning fast after that, too.** Kasi is a native Rust program with its own drawing code. It redraws only the parts of the window that changed, so typing stays instant even in a file with 60,000 lines.
 
-**A fraction of the memory.** Most editors support every language and carry the weight of all of them. Kasi knows two, so it stays small: **about 20 MB** for the editor in our tests. clangd, the engine behind the smart suggestions, usually adds 50 to 200 MB. It goes to sleep when you leave the editor, and light mode turns it off.
+**A fraction of the memory.** Most editors support every language and carry the weight of all of them. Kasi knows two, so it stays small: **about 20 MB** for the editor in the tests. clangd, the engine behind the smart suggestions, usually adds 50 to 200 MB (though for typical code, it stays about 85MB). It goes to sleep when you leave the editor, or minimize the editor (so as to save on memory used) and light mode turns it off.
 
 **Completion that does the heavy lifting.** This is what Kasi cares about most:
 
@@ -31,7 +31,7 @@
 Kasi is for writing C and C++ and building it on your own computer. Nothing else, on purpose:
 
 - No plugins, extensions or marketplace
-- No AI
+- No embedded AI! (This is one of the major features that drove me to creating this application)
 - No accounts, telemetry or network access
 - No other languages: it shows and opens only `.c`, `.cpp` and `.txt` files, so your folders stay tidy
 
