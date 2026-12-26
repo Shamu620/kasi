@@ -1,6 +1,6 @@
 # Kasi
 
-**A lightning-fast C and C++ editor for people who are learning.**
+**A lightning-fast C and C++ editor written in RUST 🦀**
 
 *Kasi* is Swahili for *speed*. Open it, write code, press **Run**. That's all there is to it.
 
