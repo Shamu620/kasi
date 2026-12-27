@@ -75,7 +75,9 @@ fn run(name: &str, file: &str, src: &str, input: &str, mode: Mode) -> Option<(St
     std::fs::write(&f, src).unwrap();
     let b = toolchain::build(&f, &tc, toolchain::is_cpp(&f), mode);
     assert!(b.ok, "{}", b.output);
-    let mut t = Term::default();
+    let mut t = Term::for_programs();
+    t.fit(10, 80);
+    t.print(&crlf("> gcc\nBuilt\n\n"));
     t.start(&b.exe, &[], &d, &toolchain::path_with(&tc), || {}).unwrap();
     let ctx = egui::Context::default();
     let t0 = Instant::now();
@@ -215,5 +217,102 @@ fn deleted_files_go_to_the_recycle_bin() {
     assert!(!f.exists() && keep.exists());
     assert!(kasi::store::recycle(&f).is_err());
     assert!(kasi::store::recycle(&d).is_err() && keep.exists());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The prompt must stay where it is while its answer is typed, in a window much smaller than the output.
+#[test]
+fn the_prompt_stays_in_sight() {
+    let Some(tc) = toolchain::find(None) else {
+        assert!(!must(), "no compiler");
+        return;
+    };
+    let d = dir("prompt");
+    let f = d.join("menu.c");
+    std::fs::write(&f, "#include <stdio.h>\nint main(void) {\n    int n, m;\n    for (int i = 1; i <= 30; i++) printf(\"line %d\\n\", i);\n    printf(\"First number: \");\n    fflush(stdout);\n    if (scanf(\"%d\", &n) != 1) return 1;\n    printf(\"Second number: \");\n    fflush(stdout);\n    if (scanf(\"%d\", &m) != 1) return 1;\n    printf(\"Sum: %d\\n\", n + m);\n    return 0;\n}\n").unwrap();
+    let b = toolchain::build(&f, &tc, false, Mode::Fast);
+    assert!(b.ok, "{}", b.output);
+    let mut t = Term::for_programs();
+    t.fit(6, 60);
+    t.print(&crlf("> gcc menu.c\nBuilt in 0.4 s\n\n"));
+    t.start(&b.exe, &[], &d, &toolchain::path_with(&tc), || {}).unwrap();
+    let ctx = egui::Context::default();
+    fn wait(t: &mut Term, ctx: &egui::Context, last: &str) -> Vec<String> {
+        let t0 = Instant::now();
+        loop {
+            assert!(t.poll(ctx).is_none(), "it ended early: {:?}", t.text());
+            let v = t.visible();
+            if v.last().is_some_and(|l| l == last) {
+                // Anything still on its way must not move it either.
+                std::thread::sleep(Duration::from_millis(150));
+                t.poll(ctx);
+                return t.visible();
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "waiting for {last:?}, shown: {v:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let above = ["line 26", "line 27", "line 28", "line 29", "line 30"];
+    let v = wait(&mut t, &ctx, "First number:");
+    assert_eq!(v[..5], above);
+    for (key, shown) in [("1", "First number: 1"), ("2", "First number: 12"), ("5", "First number: 125"), ("\x7f", "First number: 12")] {
+        t.send(key.as_bytes());
+        let v = wait(&mut t, &ctx, shown);
+        assert_eq!(v[..5], above, "after typing {key:?}");
+    }
+    // The window changes size in the middle of an answer.
+    t.fit(3, 9);
+    assert_eq!(t.visible(), ["line 30", "First num", "ber: 12"]);
+    t.fit(4, 100);
+    assert_eq!(t.visible(), ["line 28", "line 29", "line 30", "First number: 12"]);
+    t.send(b"\r");
+    let v = wait(&mut t, &ctx, "Second number:");
+    assert_eq!(v, ["line 29", "line 30", "First number: 12", "Second number:"]);
+    t.send(b"30\r");
+    let t0 = Instant::now();
+    while t.poll(&ctx).is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(t.visible(), ["line 30", "First number: 12", "Second number: 30", "Sum: 42"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+/// Input typed between pressing Run and the program's start is not lost, and stopping a flood is instant.
+#[test]
+fn early_input_and_stopping() {
+    let Some(tc) = toolchain::find(None) else { return };
+    let d = dir("early");
+    let ctx = egui::Context::default();
+    let make = |n: &str, src: &str| {
+        let f = d.join(n);
+        std::fs::write(&f, src).unwrap();
+        let b = toolchain::build(&f, &tc, false, Mode::Fast);
+        assert!(b.ok, "{}", b.output);
+        b.exe
+    };
+    let ask = make("ask.c", "#include <stdio.h>\nint main(void) { int n = 0; scanf(\"%d\", &n); printf(\"got %d\\n\", n * 2); return 0; }\n");
+    let mut t = Term::for_programs();
+    t.send(b"99");
+    t.waiting = true;
+    t.send(b"21\r");
+    t.start(&ask, &[], &d, &toolchain::path_with(&tc), || {}).unwrap();
+    let t0 = Instant::now();
+    while t.poll(&ctx).is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{:?}", t.text());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(t.text().contains("got 42"), "{:?}", t.text());
+    let flood = make("flood.c", "#include <stdio.h>\nint main(void) { for (;;) puts(\"again and again\"); }\n");
+    for _ in 0..5 {
+        t.clear();
+        t.start(&flood, &[], &d, &toolchain::path_with(&tc), || {}).unwrap();
+        for _ in 0..20 {
+            t.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+        t.stop();
+        assert!(t0.elapsed() < Duration::from_millis(500), "stopping took {:?}", t0.elapsed());
+    }
     let _ = std::fs::remove_dir_all(d);
 }

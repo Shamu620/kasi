@@ -63,6 +63,8 @@ pub struct Tab {
     backed_up: i32,
     changed_at: Instant,
     pub stops: Vec<Vec<(usize, usize)>>,
+    /// Collapsed blocks.
+    pub folds: Vec<crate::fold::Fold>,
     pub stop: usize,
 }
 impl Tab {
@@ -229,6 +231,12 @@ pub struct App {
     stored_at: Instant,
     /// The pointer moved since the last key press, so hovering is meant.
     pub pointing: bool,
+    /// Where a column selection began (Alt+drag), as line and column.
+    pub boxed: Option<(usize, usize)>,
+    /// Collapsed-block labels as last drawn, and their lines.
+    pub chips: Vec<(egui::Rect, usize)>,
+    /// The button went down on an arrow, so moving on selects nothing.
+    pub skip_drag: bool,
     jobs: Option<Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     mem: Arc<(AtomicU64, AtomicU64, AtomicU32)>,
@@ -332,7 +340,7 @@ impl App {
             problems: vec![],
             building: None,
             deleting: None,
-            run: Term::default(),
+            run: Term::for_programs(),
             shell: Term::default(),
             focus_term: false,
             tree: Tree::default(),
@@ -345,6 +353,9 @@ impl App {
             stored: settings.clone(),
             stored_at: Instant::now(),
             pointing: false,
+            boxed: None,
+            chips: vec![],
+            skip_drag: false,
             jobs: Some(jtx),
             worker: Some(worker),
             mem,
@@ -467,6 +478,7 @@ impl App {
             backed_up: 1,
             changed_at: Instant::now(),
             stops: vec![],
+            folds: vec![],
             stop: 0,
         });
         self.active = self.tabs.len() - 1;
@@ -523,6 +535,8 @@ impl App {
         if i < self.tabs.len() && i != self.active {
             self.active = i;
             self.close_popups();
+            // Something in the terminal may have changed it.
+            self.check_disk();
         }
         self.focus_editor = true;
     }
@@ -631,7 +645,8 @@ impl App {
     fn close(&mut self, i: usize) {
         if self.tabs[i].buf.dirty() && !(self.tabs[i].path.is_none() && self.tabs[i].buf.is_empty()) {
             self.switch(i);
-            self.modal = Some(Modal::CloseTab(self.tabs[i].id));
+            // Coming to the front may have found that the file changed on disk: that question goes first.
+            if self.modal.is_none() { self.modal = Some(Modal::CloseTab(self.tabs[i].id)) }
         } else {
             self.drop_tab(i);
         }
@@ -801,6 +816,7 @@ impl App {
                 (d.start, d.end) = (c.map(d.start, true), c.map(d.end, false));
                 d.end = d.end.max(d.start);
             }
+            crate::fold::follow(&mut t.folds, c);
             for (k, g) in t.stops.iter_mut().enumerate() {
                 for r in g {
                     // The stop being typed in grows; the others only move.
@@ -821,7 +837,90 @@ impl App {
             }
         }
         self.hover = None;
+        self.refold(i);
         self.ctx.request_repaint_after(Duration::from_millis(1600));
+    }
+    /// Bring the hidden lines up to date. A block opens when a caret lands in it.
+    pub fn refold(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        if t.folds.is_empty() && t.buf.hidden.is_empty() {
+            return;
+        }
+        crate::fold::check(&mut t.folds, &t.buf);
+        t.buf.hide(crate::fold::hidden(&t.folds, &t.buf));
+    }
+    /// Collapse or expand. `line` is where a block opens; None means the block around the caret.
+    pub fn fold(&mut self, line: Option<usize>, close: Option<bool>) {
+        let t = &mut self.tabs[self.active];
+        if t.plain {
+            return;
+        }
+        let head = t.buf.sel.head;
+        let here = line.unwrap_or(t.buf.line_of(head));
+        if let Some(k) = t.folds.iter().position(|f| f.line == here) {
+            if close != Some(true) {
+                t.folds.remove(k);
+            }
+            t.buf.hide(crate::fold::hidden(&t.folds, &t.buf));
+            return;
+        }
+        if close == Some(false) {
+            return;
+        }
+        let all = crate::fold::blocks(&t.buf, &mut t.lx, t.cpp);
+        let f = all.iter().find(|f| f.line == here).or_else(|| if line.is_none() { all.iter().rev().find(|f| f.open < head && head <= f.close) } else { None });
+        let Some(f) = f.copied() else { return };
+        t.folds.push(f);
+        self.leave_hidden(&[f]);
+    }
+    /// A caret inside a block that is being collapsed goes to the end of its heading.
+    fn leave_hidden(&mut self, folds: &[crate::fold::Fold]) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        for f in folds {
+            let last = t.buf.line_of(f.close);
+            let inside = |p: usize| (f.line + 1..last).contains(&t.buf.line_of(p));
+            if t.buf.carets().iter().any(|s| inside(s.head) || inside(s.anchor)) {
+                let to = t.buf.line_end(f.line);
+                t.buf.set_sel(Sel::at(to));
+                t.reveal = Reveal::Near;
+            }
+        }
+        self.close_popups();
+        self.refold(i);
+    }
+    fn fold_all(&mut self, close: bool) {
+        let t = &mut self.tabs[self.active];
+        t.folds.clear();
+        if close && !t.plain {
+            // The outermost blocks: whole functions and structs.
+            let mut end = 0;
+            for f in crate::fold::blocks(&t.buf, &mut t.lx, t.cpp) {
+                if f.open >= end {
+                    end = f.close;
+                    t.folds.push(f);
+                }
+            }
+            let all = t.folds.clone();
+            self.leave_hidden(&all);
+        }
+        self.refold(self.active);
+        self.tabs[self.active].reveal = Reveal::Near;
+    }
+    /// A library name was just finished: write the #include it still needs.
+    pub fn add_header(&mut self, end: usize, next: Option<char>) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if t.plain || !t.buf.before(end).is_some_and(crate::buffer::is_word) || t.lx.context(&t.buf, end, t.cpp) != crate::syntax::Tok::Plain {
+            return;
+        }
+        let Some(h) = crate::clib::missing(&t.buf, end, next, t.cpp) else { return };
+        let inc = crate::clib::includes(&t.buf);
+        let (at, text) = crate::clib::add(&t.buf, &inc, h);
+        // Its own undo step, for anyone who does not want it.
+        t.buf.group(|b| b.edit_keep(at, at, &text));
+        self.sync(i);
+        self.say(format!("Added #include <{h}>"));
     }
     fn at(&self, i: usize, p: usize) -> Value {
         let (l, c) = self.tabs[i].buf.lc(p);
@@ -1250,6 +1349,9 @@ impl App {
         let it = r.item.clone();
         let i = self.active;
         self.end_stops();
+        if !self.tabs[i].buf.more.is_empty() {
+            return self.accept_everywhere(&it, p.start);
+        }
         let a = complete::accept(&mut self.tabs[i].buf, &it, p.start, whole);
         self.sync(i);
         self.tabs[i].stops = a.stops;
@@ -1267,6 +1369,28 @@ impl App {
         if it.insert.ends_with("<$0") {
             self.update_popup(Some('<'), false);
         }
+    }
+    /// With several carets, the chosen name replaces the letters typed at each of them.
+    fn accept_everywhere(&mut self, it: &Item, start: usize) {
+        let i = self.active;
+        let b = &mut self.tabs[i].buf;
+        let typed = b.slice(start, b.sel.head);
+        let n = typed.chars().count();
+        let (full, _) = if it.snippet { complete::expand(&it.insert) } else { (it.insert.clone(), vec![]) };
+        let text = if full.contains('\n') || it.source == complete::Source::Postfix { it.name.clone() } else { full };
+        b.each(|b| {
+            let h = b.sel.head;
+            if h >= n && b.slice(h - n, h) == typed {
+                b.edit(h - n, h, &text);
+                if text.ends_with("()") { b.left(false, false) }
+            }
+        });
+        let extra: Vec<_> = it.extra.iter().map(|(r, t)| (b.pos(r[0], r[1]), b.pos(r[2], r[3]), t.clone())).collect();
+        for (x, y, t) in extra {
+            if y <= start { b.edit_keep(x, y, &t) }
+        }
+        self.sync(i);
+        self.tabs[i].reveal = Reveal::Near;
     }
     /// Move to the next (or previous) gap in an inserted template. False if there is none.
     pub fn next_stop(&mut self, back: bool) -> bool {
@@ -1314,7 +1438,7 @@ impl App {
         let t = &self.tabs[self.active];
         if let Some(r) = t.stops.get(t.stop).map(|g| g[0]) {
             let h = t.buf.sel.head;
-            if h < r.0 || h > r.1 {
+            if h < r.0 || h > r.1 || !t.buf.more.is_empty() {
                 self.end_stops();
             }
         }
@@ -1323,7 +1447,7 @@ impl App {
     /// The right-click menu of the text area.
     pub fn edit_menu(&mut self, ui: &mut egui::Ui) {
         let i = self.active;
-        let (some, plain) = (!self.tabs[i].buf.sel.is_empty(), self.tabs[i].plain);
+        let (some, plain) = (self.tabs[i].buf.carets().iter().any(|s| !s.is_empty()), self.tabs[i].plain);
         let item = |ui: &mut egui::Ui, on: bool, name: &str, key: &str| ui.add_enabled(on, egui::Button::new(name).shortcut_text(key)).clicked();
         ui.set_min_width(210.0);
         let mut hit = true;
@@ -1345,6 +1469,10 @@ impl App {
             self.exec(Cmd::Comment);
         } else if !plain && item(ui, true, "Format code", "Ctrl+Shift+I") {
             self.exec(Cmd::Format);
+        } else if !plain && item(ui, true, "Collapse or expand block", "Ctrl+Shift+[") {
+            self.exec(Cmd::Fold);
+        } else if item(ui, true, "Select next same word", "Alt+J") {
+            self.exec(Cmd::NextSame);
         } else {
             hit = false;
         }
@@ -1424,6 +1552,11 @@ impl App {
         let name = tc.driver(cpp).file_stem().unwrap_or_default().to_string_lossy().to_string();
         self.run.print(&format!("\x1b[2m> {name} {} {} {}\x1b[0m\r\n", toolchain::flags(cpp).join(" "), toolchain::build_flags(mode).join(" "), self.run.title));
         self.panel = Panel::Run;
+        if run {
+            // Input typed right after pressing Run belongs to the program, not in the code.
+            self.run.waiting = true;
+            self.focus_term = true;
+        }
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -1447,6 +1580,9 @@ impl App {
             if let Some(why) = toolchain::explain_exit(x.code, x.signal.as_deref()) {
                 self.run.print(&format!("\x1b[33mThe program stopped because {why}.\x1b[0m\r\n"));
             }
+            // It may have written files that are listed or open here.
+            self.tree.refresh();
+            self.check_disk();
             // If the user was typing input, a last Enter must not land in the code. Esc or a click goes back.
             if self.run.used {
                 self.run.print("\x1b[2mPress Esc to go back to your code.\x1b[0m\r\n");
@@ -1475,6 +1611,8 @@ impl App {
         if !b.ok {
             let n = if errors > 0 { format!(": {}", plural(errors, "error")) } else { String::new() };
             self.run.print(&format!("\x1b[31mBuild failed{n}\x1b[0m\r\n\x1b[2mClick a line such as file.c:3:5 to go there.\x1b[0m\r\n"));
+            self.run.waiting = false;
+            if run && self.panel == Panel::Run { self.focus_editor = true }
             return self.say(format!("Build failed{n}"));
         }
         let w = if warnings > 0 { format!(", {}", plural(warnings, "warning")) } else { String::new() };
@@ -1501,10 +1639,12 @@ impl App {
         code.resize(b.critical.len(), String::new());
         if !run {
             self.panel = Panel::Problems;
+            self.focus_editor = true;
         } else if !self.settings.guard {
             self.start_program(&b.exe);
         } else if self.modal.is_none() {
             self.close_popups();
+            self.run.waiting = false;
             self.modal = Some(Modal::Critical(id, Arc::new(b.critical.into_iter().zip(code).collect()), b.exe));
         }
     }
@@ -1664,6 +1804,14 @@ impl App {
     }
 
     // ---- commands ----
+    fn carets(&mut self, f: impl FnOnce(&mut Buffer)) {
+        self.close_popups();
+        self.end_stops();
+        let t = &mut self.tabs[self.active];
+        f(&mut t.buf);
+        t.reveal = Reveal::Near;
+        self.focus_editor = true;
+    }
     fn exec(&mut self, c: Cmd) {
         match c {
             Cmd::New => self.ask_new(None),
@@ -1676,7 +1824,7 @@ impl App {
             Cmd::Save => { self.save(self.active, false); }
             Cmd::SaveAs => { self.save(self.active, true); }
             Cmd::Close => self.close(self.active),
-            Cmd::Run => if self.run.running() { self.run.stop(); self.build(true) } else { self.build(true) },
+            Cmd::Run => if self.building.is_some() { self.say("Still building") } else { self.run.stop(); self.build(true) },
             Cmd::Stop => {
                 if self.run.running() {
                     self.run.stop();
@@ -1691,6 +1839,14 @@ impl App {
             }
             Cmd::Format => self.format(),
             Cmd::Rename => self.ask_rename(),
+            Cmd::Fold => self.fold(None, None),
+            Cmd::Unfold => self.fold(None, Some(false)),
+            Cmd::FoldAll => self.fold_all(true),
+            Cmd::UnfoldAll => self.fold_all(false),
+            Cmd::CaretUp => self.carets(|b| b.add_line_caret(false)),
+            Cmd::CaretDown => self.carets(|b| b.add_line_caret(true)),
+            Cmd::NextSame => self.carets(|b| b.add_next()),
+            Cmd::AllSame => self.carets(|b| b.add_all()),
             Cmd::Definition => self.goto_definition(),
             Cmd::Back => self.go_back(),
             Cmd::Find => self.open_find(false),
@@ -1774,6 +1930,15 @@ impl App {
 
     // ---- window ----
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Alt+J is a command, not a letter. AltGr arrives as Ctrl+Alt and does type.
+        ctx.input_mut(|i| {
+            let mut alt = false;
+            i.events.retain(|e| match e {
+                egui::Event::Key { pressed: true, modifiers: m, .. } => { alt = m.alt && !m.ctrl; true }
+                egui::Event::Text(_) => !std::mem::take(&mut alt),
+                _ => true,
+            });
+        });
         if self.modal.is_some() {
             return;
         }
@@ -1801,7 +1966,8 @@ impl App {
             (ctrl, Key::N, Cmd::New), (ctrl, Key::O, Cmd::Open), (shift, Key::O, Cmd::OpenFolder),
             (ctrl, Key::S, Cmd::Save), (shift, Key::S, Cmd::SaveAs), (ctrl, Key::W, Cmd::Close),
             (none, Key::F5, Cmd::Run), (none, Key::F9, Cmd::Run), (Modifiers::SHIFT, Key::F5, Cmd::Stop), (ctrl, Key::F9, Cmd::Build),
-            (none, Key::F12, Cmd::Definition), (none, Key::F2, Cmd::Rename), (shift, Key::I, Cmd::Format), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
+            (none, Key::F12, Cmd::Definition), (none, Key::F2, Cmd::Rename), (shift, Key::OpenBracket, Cmd::Fold), (shift, Key::OpenCurlyBracket, Cmd::Fold), (shift, Key::CloseBracket, Cmd::Unfold), (shift, Key::CloseCurlyBracket, Cmd::Unfold),
+            (alt, Key::J, Cmd::NextSame), (shift, Key::L, Cmd::AllSame), (shift, Key::I, Cmd::Format), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
             (ctrl, Key::G, Cmd::Line), (ctrl, Key::Backtick, Cmd::Terminal), (shift, Key::M, Cmd::Problems), (ctrl, Key::B, Cmd::Sidebar),
             (ctrl, Key::Comma, Cmd::Settings), (shift, Key::P, Cmd::Palette), (ctrl, Key::Plus, Cmd::Bigger), (ctrl, Key::Equals, Cmd::Bigger),
             (shift, Key::Plus, Cmd::Bigger), (ctrl, Key::Minus, Cmd::Smaller),
@@ -2200,6 +2366,7 @@ impl App {
             _ => ("clangd stopped", th.error),
         };
         let sel = t.buf.sel.end() - t.buf.sel.start();
+        let many = t.buf.more.len() + 1;
         let lang = if t.plain { "Text" } else if t.cpp { "C++17" } else { "C17" };
         let eol = if t.buf.crlf { "CRLF" } else { "LF" };
         let mb = |x: &AtomicU64| x.load(Ordering::Relaxed) / (1 << 20);
@@ -2227,7 +2394,7 @@ impl App {
                 ui.painter().circle_filled(r.rect.left_center() - egui::vec2(8.0, 0.0), 3.0, sc);
                 ui.add_space(2.0);
                 s(ui, &format!("{lang}  {eol}"));
-                s(ui, &format!("Line {}, column {}{}", l + 1, col + 1, if sel > 0 { format!(" ({sel} selected)") } else { String::new() }));
+                s(ui, &format!("Line {}, column {}{}", l + 1, col + 1, if many > 1 { format!("   {many} cursors, Esc for one") } else if sel > 0 { format!(" ({sel} selected)") } else { String::new() }));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
                     if self.status.1.elapsed() < Duration::from_secs(8) {
@@ -2270,13 +2437,14 @@ impl App {
             Panel::Run | Panel::Shell => {
                 let run = self.panel == Panel::Run;
                 let t = if run { &mut self.run } else { &mut self.shell };
-                if run && !t.running() && t.text().trim().is_empty() {
+                if run && t.is_blank() {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| { ui.add_space(12.0); ui.label(RichText::new("Press Run or F5. Your program's output appears here, and you can type its input here too.").color(th.dim)) });
                     return;
                 }
                 let shown = t.show(ui, egui::Id::unique(if run { "run-term" } else { "shell-term" }), th, size, focus);
-                if run && std::mem::take(&mut t.leave) { self.focus_editor = true }
+                if std::mem::take(&mut t.leave) { self.focus_editor = true }
+                if std::mem::take(&mut t.paste) { self.paste = true }
                 if let Some(line) = shown {
                     // A click on "file.c:3:5: error: ..." goes to that place.
                     if let Some(p) = toolchain::parse_problems(&line).pop() {
@@ -2518,8 +2686,13 @@ impl App {
         });
         if r.should_close() { done = true }
         if done {
-            // A failed save may have put up a new message; leave that one.
-            if matches!((&self.modal, &m), (Some(Modal::Message(a)), Modal::Message(b)) if a == b) || !matches!(self.modal, Some(Modal::Message(_))) {
+            // The answer may have put up another question, such as "changed on disk"; leave that one.
+            let new = match (&self.modal, &m) {
+                (Some(Modal::Message(a)), Modal::Message(b)) => a != b,
+                (Some(a), b) => std::mem::discriminant(a) != std::mem::discriminant(b),
+                _ => false,
+            };
+            if !new {
                 self.modal = None;
             }
             if recheck { self.check_disk() }
@@ -2586,7 +2759,7 @@ pub fn shadow() -> egui::Shadow {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
-    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Definition, Back, Find, Replace, Line,
+    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Fold, Unfold, FoldAll, UnfoldAll, CaretUp, CaretDown, NextSame, AllSame, Definition, Back, Find, Replace, Line,
     Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment,
 }
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -2599,6 +2772,14 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Format code", "Ctrl+Shift+I", Cmd::Format),
     ("Rename a variable or function", "F2", Cmd::Rename),
     ("Go to definition", "F12", Cmd::Definition),
+    ("Collapse or expand block", "Ctrl+Shift+[", Cmd::Fold),
+    ("Expand block", "Ctrl+Shift+]", Cmd::Unfold),
+    ("Collapse all functions", "", Cmd::FoldAll),
+    ("Expand everything", "", Cmd::UnfoldAll),
+    ("Add a cursor above", "Ctrl+Alt+Up", Cmd::CaretUp),
+    ("Add a cursor below", "Ctrl+Alt+Down", Cmd::CaretDown),
+    ("Select next same word", "Alt+J", Cmd::NextSame),
+    ("Select all same words", "Ctrl+Shift+L", Cmd::AllSame),
     ("Go back", "Alt+Left", Cmd::Back),
     ("Go to line", "Ctrl+G", Cmd::Line),
     ("Find", "Ctrl+F", Cmd::Find),

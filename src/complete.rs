@@ -1,5 +1,6 @@
 //! Completion: fuzzy matching, ranking, instant local suggestions, snippets and postfix templates.
 use crate::buffer::{Buffer, is_word};
+use crate::clib;
 use crate::syntax::{KEYWORDS_C, KEYWORDS_CPP, Lexer, TYPES_C, Tok};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -407,13 +408,14 @@ pub fn instant(b: &Buffer, lx: &mut Lexer, p: usize, cpp: bool, place: &Place) -
             let ls = b.line_start(b.line_of(p));
             let angle = b.slice(ls, *start).contains('<');
             if angle && b.before(*start) == Some('<') {
+                let c;
                 let heads: &[&str] = if cpp {
                     &["iostream", "vector", "string", "algorithm", "map", "set", "unordered_map", "fstream", "sstream", "memory",
                       "iomanip", "cmath", "cstdio", "cstdlib", "cstring", "queue", "stack", "array", "utility", "functional",
                       "numeric", "chrono", "thread", "random", "limits", "stdexcept"]
                 } else {
-                    &["stdio.h", "stdlib.h", "string.h", "math.h", "stdbool.h", "stdint.h", "ctype.h", "time.h", "limits.h",
-                      "errno.h", "assert.h", "float.h", "stddef.h", "stdarg.h", "signal.h"]
+                    c = clib::headers().collect::<Vec<_>>();
+                    &c
                 };
                 let close = if b.char(p) == Some('>') { "" } else { ">" };
                 out.extend(heads.iter().map(|h| local(h, Kind::File, Source::Keyword, &format!("{h}{close}"), "", 0.8)));
@@ -436,6 +438,10 @@ pub fn instant(b: &Buffer, lx: &mut Lexer, p: usize, cpp: bool, place: &Place) -
             out.extend(words(b, lx, *start, cpp));
             if cpp {
                 out.extend(std_names(b));
+            } else {
+                // These come with their header instead.
+                out.retain(|i| i.source != Source::Keyword || !clib::names().any(|n| n.1 == i.name));
+                out.extend(c_names(b));
             }
             if first {
                 out.extend(snippets(cpp, at_top));
@@ -458,20 +464,32 @@ const STD: &[(&str, &str)] = &[
     ("thread", "thread"), ("mutex", "mutex lock_guard unique_lock"), ("chrono", "chrono"), ("random", "mt19937 random_device uniform_int_distribution"),
     ("limits", "numeric_limits"), ("cmath", "sqrt pow"), ("bitset", "bitset"),
 ];
+/// The header of a name in std::.
+pub fn std_header(name: &str) -> Option<&'static str> {
+    STD.iter().find(|(_, n)| n.split(' ').any(|n| n == name)).map(|s| s.0)
+}
+/// C library names, each with the header it needs, even before the header is there.
+fn c_names(b: &Buffer) -> Vec<Item> {
+    let inc = clib::includes(b);
+    clib::names()
+        .map(|(h, n, kind)| {
+            let call = kind == Kind::Func;
+            let mut it = local(n, kind, Source::Std, &format!("{n}{}", if call { "($0)" } else { "" }), h, if n.len() < 3 { 0.6 } else { 0.7 });
+            it.snippet = call;
+            if !clib::covered(&inc.have, h, n) {
+                let (at, text) = clib::add(b, &inc, h);
+                let (l, c) = b.lc(at);
+                it.extra = vec![([l, c, l, c], text)];
+                it.include = Some(format!("<{h}>"));
+            }
+            it
+        })
+        .collect()
+}
 /// `so` offers std::sort and adds <algorithm>, even before the header is there.
 fn std_names(b: &Buffer) -> Vec<Item> {
-    let (mut have, mut last, mut using) = (vec![], None, false);
-    for l in 0..b.lines().min(400) {
-        let t = b.line_text(l);
-        let t = t.trim();
-        if let Some(h) = t.strip_prefix('#').map(str::trim_start).and_then(|t| t.strip_prefix("include")) {
-            have.push(h.trim().trim_matches(['<', '>', '"']).to_string());
-            last = Some(l);
-        }
-        using |= t.starts_with("using namespace std;");
-    }
-    let at = last.map_or(0, |l| l + 1);
-    let gap = if last.is_none() && !b.line_text(0).trim().is_empty() { "\n" } else { "" };
+    let inc = clib::includes(b);
+    let (have, using) = (&inc.have, inc.using);
     let mut out = vec![];
     for (h, names) in STD {
         let missing = !have.iter().any(|x| x == h || x == "bits/stdc++.h");
@@ -489,7 +507,9 @@ fn std_names(b: &Buffer) -> Vec<Item> {
             let mut it = local(n, kind, Source::Std, &format!("{q}{n}{}", if call { "($0)" } else { "" }), if using { "" } else { "std::" }, 0.72);
             it.snippet = call;
             if missing {
-                it.extra = vec![([at, 0, at, 0], format!("#include <{h}>\n{gap}"))];
+                let (at, text) = clib::add(b, &inc, h);
+                let (l, c) = b.lc(at);
+                it.extra = vec![([l, c, l, c], text)];
                 it.include = Some(format!("<{h}>"));
             }
             out.push(it);

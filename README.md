@@ -30,7 +30,7 @@
 ![Suggestions in C and C++, side by side](assets/screens/completion.png)
 
 - **The useful ones come first.** In C++, `pb` gives `push_back`. In C, `s->` lists the members of your struct
-- **Forgotten headers are added for you.** `mal` gives `malloc` and `#include <stdlib.h>` in C; `sor` gives `std::sort` and `#include <algorithm>` in C++
+- **Forgotten headers are added for you.** `mal` gives `malloc` and `#include <stdlib.h>` in C; `sor` gives `std::sort` and `#include <algorithm>` in C++. Typing it all yourself works too: `true` in C brings `#include <stdbool.h>`
 - **Parameter hints** show what a function expects while you fill it in
 - **Templates** for `main`, `for`, `while`, `switch`, `struct` and `class`
 
@@ -60,6 +60,10 @@ It follows each path through a function, early returns included, and stays silen
 **Tidy code with one shortcut.** Ctrl+Shift+I fixes the spacing and indentation, in C and C++. One Ctrl+Z undoes it.
 
 ![A messy C program before and after formatting](assets/screens/format.png)
+
+**Edit many lines at once, and fold away the rest.** Alt+click puts a cursor on every line you want, and Alt+drag selects a column. Click the arrow beside a function to collapse it.
+
+![Three cursors adding = 0 to three lines of C, and a C++ file with a struct and a function collapsed](assets/screens/editing.png)
 
 **Easy to find your way around.** Pick C, C++ or text when you make a file, right-click one in the list to delete it (it goes to the Recycle Bin), search every command with Ctrl+Shift+P, or right-click for the common ones.
 
@@ -103,6 +107,10 @@ You also need a C/C++ compiler. Kasi finds the MinGW that comes with Code::Block
 | Find / Replace / Go to line | Ctrl+F / Ctrl+H / Ctrl+G |
 | Comment / Duplicate / Delete line | Ctrl+/ / Ctrl+D / Ctrl+Shift+K |
 | Move line | Alt+Up, Alt+Down |
+| More cursors | Alt+click, or Ctrl+Alt+Up / Ctrl+Alt+Down. Esc goes back to one |
+| Select a column | Alt+drag |
+| Select next / all same words | Alt+J / Ctrl+Shift+L |
+| Collapse / expand block | Ctrl+Shift+[ / Ctrl+Shift+] |
 | Settings (10 themes, 8 fonts) | Ctrl+, |
 
 In the suggestion list, Enter inserts and Tab also replaces the rest of the word.
@@ -120,7 +128,8 @@ Every push builds and tests it on Windows. To build it yourself, install [Rust](
 | File | What it does |
 |---|---|
 | `src/complete.rs` | Suggestions and their order |
-| `src/buffer.rs`, `src/syntax.rs` | Text, undo and highlighting |
+| `src/buffer.rs`, `src/syntax.rs`, `src/fold.rs` | Text, cursors, undo, highlighting and collapsing |
+| `src/clib.rs` | The C library's names and their headers |
 | `src/checks.rs` | Critical mistakes |
 | `src/lsp.rs`, `src/toolchain.rs`, `src/term.rs` | clangd, the compiler and the terminal |
 | `src/raster.rs`, `src/window.rs` | Drawing and the window |

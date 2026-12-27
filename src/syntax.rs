@@ -35,7 +35,7 @@ pub struct Span {
 pub const KEYWORDS_C: &[&str] = &[
     "auto", "break", "case", "const", "continue", "default", "do", "else", "enum", "extern", "for", "goto", "if", "inline",
     "register", "restrict", "return", "sizeof", "static", "struct", "switch", "typedef", "union", "volatile", "while",
-    "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local",
+    "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local", "true", "false",
 ];
 pub const KEYWORDS_CPP: &[&str] = &[
     "alignas", "alignof", "asm", "auto", "break", "case", "catch", "class", "co_await", "co_return", "co_yield", "concept",
@@ -49,7 +49,7 @@ pub const KEYWORDS_CPP: &[&str] = &[
 pub const TYPES_C: &[&str] = &[
     "char", "double", "float", "int", "long", "short", "signed", "unsigned", "void", "_Bool", "bool", "size_t", "ssize_t",
     "ptrdiff_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "intptr_t",
-    "uintptr_t", "wchar_t", "FILE", "va_list", "time_t",
+    "uintptr_t", "wchar_t", "FILE", "va_list", "time_t", "clock_t", "intmax_t", "uintmax_t", "jmp_buf", "sig_atomic_t",
 ];
 const TYPES_CPP: &[&str] = &[
     "char8_t", "char16_t", "char32_t", "string", "string_view", "vector", "map", "set", "unordered_map", "unordered_set",

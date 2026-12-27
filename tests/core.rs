@@ -38,7 +38,7 @@ fn random_commands_never_corrupt_text() {
         let mut mirror = Buffer::new(seed_text);
         for _ in 0..120 {
             let n = b.len();
-            match r.n(26) {
+            match r.n(38) {
                 0..=5 => b.type_text(["a", "(", ")", "{", "}", "\"", "'", " ", "é", ";", "[", "]"][r.n(12)], r.n(3) > 0),
                 6 => b.newline(true),
                 7 | 8 => b.backspace(r.n(4) == 0),
@@ -58,8 +58,23 @@ fn random_commands_never_corrupt_text() {
                 22 => b.right(r.n(2) == 0, r.n(2) == 0),
                 23 => b.home(r.n(2) == 0),
                 24 => b.end(r.n(2) == 0),
+                25 | 26 => b.add_caret(Sel { anchor: r.n(n + 1), head: r.n(n + 1) }),
+                27 => b.toggle_caret(r.n(n + 1)),
+                28 => b.add_line_caret(r.n(2) == 0),
+                29 | 30 => { let code = r.n(3) > 0; let k = r.n(12); b.type_all(["a", "(", ")", "{", "}", "\"", "'", " ", "é", ";", "[", "]"][k], |_| code) }
+                31 => { let w = r.n(4) == 0; b.each(|b| b.backspace(w)) }
+                32 => b.each(|b| b.newline(true)),
+                33 => { b.one_per_line(); let k = r.n(4); b.each(|b| match k { 0 => b.duplicate(), 1 => b.toggle_comment(), 2 => b.delete_line(), _ => b.tab() }) }
+                34 => { let d = r.n(3) as isize - 1; b.each(|b| b.vertical(d, d == 0)) }
+                35 => if r.n(2) == 0 { b.add_next() } else if b.len() < 600 { b.add_all() },
+                36 => { let l = b.lines(); b.select_box((r.n(l), r.n(9)), (r.n(l), r.n(9))) }
+                37 => match r.n(4) { 0 => b.paste("one\ntwo"), 1 => b.paste("x"), 2 => { b.cut(); } _ => { b.after_break(); b.align_case() } },
                 _ => b.set_sel(Sel { anchor: r.n(n + 1), head: r.n(n + 1) }),
             }
+            if b.len() > 4000 { b.set_sel(Sel::at(0)); }
+            let all = b.carets();
+            assert!(all.windows(2).all(|w| w[0].end() <= w[1].start()), "overlapping carets, seed {seed}: {all:?}");
+            assert!(all.iter().all(|s| s.anchor <= b.len() && s.head <= b.len()));
             assert!(b.sel.anchor <= b.len() && b.sel.head <= b.len());
             for c in b.changes.drain(..) {
                 let (s, e) = (mirror.pos(c.start_lc.0, c.start_lc.1), mirror.pos(c.end_lc.0, c.end_lc.1));
@@ -502,5 +517,230 @@ fn replacing_the_middle_never_corrupts() {
         assert_eq!(b.text(), y);
         b.undo();
         assert_eq!(b.text(), x);
+    }
+}
+
+/// Carets as "|", one after the other.
+fn many(text: &str) -> Buffer {
+    let mut b = Buffer::new(&text.replace('|', ""));
+    let at: Vec<usize> = text.chars().enumerate().filter(|c| c.1 == '|').enumerate().map(|(k, c)| c.0 - k).collect();
+    b.set_sel(Sel::at(at[0]));
+    for p in &at[1..] { b.add_caret(Sel::at(*p)) }
+    b
+}
+fn shown(b: &Buffer) -> String {
+    let mut c: Vec<char> = b.text().chars().collect();
+    for s in b.carets().iter().rev() { c.insert(s.head, '|') }
+    c.into_iter().collect()
+}
+#[test]
+fn several_carets() {
+    let mut b = many("int a|;\nint b|;\nint c|;\n");
+    for c in "_1 = f(2".chars() { b.type_all(&c.to_string(), |_| true) }
+    assert_eq!(shown(&b), "int a_1 = f(2|);\nint b_1 = f(2|);\nint c_1 = f(2|);\n");
+    b.type_all(")", |_| true);
+    assert_eq!(shown(&b), "int a_1 = f(2)|;\nint b_1 = f(2)|;\nint c_1 = f(2)|;\n");
+    // Undo goes back word by word, not letter by letter, and brings the carets back.
+    let mut n = 0;
+    while b.dirty() { b.undo(); n += 1; assert!(n < 7, "too many steps") }
+    assert_eq!(shown(&b), "int a|;\nint b|;\nint c|;\n");
+    while b.redo() {}
+    assert_eq!(shown(&b), "int a_1 = f(2|);\nint b_1 = f(2|);\nint c_1 = f(2|);\n");
+    let mut b = many("x|x\ny|y");
+    b.each(|b| b.newline(true));
+    assert_eq!(shown(&b), "x\n|x\ny\n|y");
+    b.each(|b| b.backspace(false));
+    assert_eq!(shown(&b), "x|x\ny|y");
+    b.each(|b| b.backspace(false));
+    assert_eq!(shown(&b), "|x\n|y");
+}
+#[test]
+fn adding_carets() {
+    let mut b = many("ab|cd\n\nabcdef\nabc");
+    for _ in 0..5 { b.add_line_caret(true) }
+    assert_eq!(shown(&b), "ab|cd\n|\nab|cdef\nab|c");
+    b.each(|b| b.vertical(1, false));
+    assert_eq!(shown(&b), "abcd\n|\nab|cdef\nab|c|");
+    b.each(|b| b.vertical(1, false));
+    assert_eq!(shown(&b), "abcd\n\nab|cdef\nab|c|", "carets that meet become one");
+    let mut b = at("int i = 0; for (int i; i < 9; i|++) in(i);");
+    b.add_next();
+    assert_eq!(b.selected(), "i");
+    b.add_next();
+    assert_eq!(b.carets().len(), 2);
+    b.add_all();
+    b.type_all("k", |_| true);
+    assert_eq!(b.text(), "int k = 0; for (int k; k < 9; k++) in(k);");
+    // A box over three lines, the middle one too short to reach it.
+    let mut b = Buffer::new("aaaa1111\nbb\ncccc3333\n");
+    b.select_box((0, 4), (2, 6));
+    assert_eq!(b.copy(), "11\n33");
+    b.type_all("-", |_| true);
+    assert_eq!(b.text(), "aaaa-11\nbb\ncccc-33\n");
+    let mut b = many("a|\nb|");
+    b.paste("1\n2");
+    assert_eq!(b.text(), "a1\nb2");
+    b.paste("z");
+    assert_eq!(b.text(), "a1z\nb2z");
+    // Clicking a caret away.
+    b.toggle_caret(3);
+    assert_eq!(b.carets().len(), 1);
+}
+#[test]
+fn break_moves_on_to_the_next_case() {
+    let go = |t: &str| { let mut b = at(t); b.type_text(";", true); let did = b.after_break(); (did, show(&b)) };
+    let head = "switch (n) {\n    case 1:\n        f();\n";
+    assert_eq!(go(&format!("{head}        break|\n}}")), (true, format!("{head}        break;\n    |\n}}")));
+    assert_eq!(go("switch (n) {\n    case 1: f(); break|\n}"), (true, "switch (n) {\n    case 1: f(); break;\n    |\n}".into()));
+    // One blank line below is used, not doubled.
+    assert_eq!(go(&format!("{head}        break|\n\n}}")), (true, format!("{head}        break;\n    |\n}}")));
+    for t in [
+        "while (1) {\n    break|\n}",
+        "switch (n) {\n    case 1:\n        if (x)\n            break|\n}",
+        "switch (n) {\n    case 1:\n        if (x) break|\n}",
+        "switch (n) {\n    case 1:\n        while (1) {\n            break|\n        }\n}",
+        "switch (n) {\n    case 1:\n        break|\n    case 2:\n}",
+        "int break|\n",
+        "switch (n) {\n    case 1:\n        break;\n    default:\n        break|\n}",
+    ] {
+        assert!(!go(t).0, "{t}");
+    }
+    // A case typed too far in lines up with the others.
+    let mut b = at("switch (n) {\n    case 1:\n        f();\n        case 2|\n}");
+    b.type_text(":", true);
+    b.align_case();
+    assert_eq!(show(&b), "switch (n) {\n    case 1:\n        f();\n    case 2:|\n}");
+    let mut b = at("switch (n) {\n    case 1:\n        f(x ? a|\n}");
+    b.type_text(":", true);
+    b.align_case();
+    assert!(show(&b).contains("        f(x ? a:|"));
+}
+#[test]
+fn hidden_lines_are_stepped_over() {
+    let mut b = Buffer::new("a {\n  b\n  c\n}\nd {\n  e\n}\nf");
+    b.hide(vec![(1, 2), (5, 5)]);
+    assert_eq!(b.rows(), 5);
+    assert_eq!((0..5).map(|r| b.line_at_row(r)).collect::<Vec<_>>(), [0, 3, 4, 6, 7]);
+    assert_eq!((0..8).map(|l| b.row_of(l)).collect::<Vec<_>>(), [0, 0, 0, 1, 2, 2, 3, 4]);
+    b.vertical(1, false);
+    assert_eq!(b.lc(b.sel.head).0, 3);
+    b.vertical(-1, false);
+    b.end(false);
+    b.right(false, false);
+    assert_eq!(b.lc(b.sel.head), (3, 0));
+    b.left(false, false);
+    assert_eq!(b.lc(b.sel.head), (0, 3));
+    b.vertical(99, false);
+    assert_eq!(b.sel.head, b.len());
+}
+
+#[test]
+fn library_names_bring_their_header() {
+    use kasi::clib;
+    let go = |t: &str, next: char, cpp: bool| { let b = at(t); clib::missing(&b, b.sel.head, Some(next), cpp) };
+    let body = |line: &str| format!("#include <stdio.h>\n\nint main(void) {{\n    {line}\n}}\n");
+    for (line, next, want) in [
+        ("bool| ", ' ', Some("stdbool.h")), ("int ok = true|", ';', Some("stdbool.h")), ("return false|", ';', Some("stdbool.h")),
+        ("int *p = malloc|", '(', Some("stdlib.h")), ("x = 2 * sqrt|", '(', Some("math.h")), ("if (isdigit|", '(', Some("ctype.h")),
+        ("n = strlen|", '(', Some("string.h")), ("uint8_t|", ' ', Some("stdint.h")), ("m = INT_MAX|", ';', Some("limits.h")), ("time_t|", ' ', Some("time.h")),
+        // Already there, or brought along by a header that is.
+        ("printf|", '(', None), ("p = NULL|", ';', None), ("size_t|", ' ', None), ("FILE|", ' ', None),
+        // Not the library's.
+        ("int time|", ';', None), ("int pow|", '(', None), ("char *strdup|", '(', None), ("p.free|", '(', None), ("p->exit|", '(', None), ("#define true|", ' ', None),
+        ("banana|", '(', None),
+    ] {
+        assert_eq!(go(&body(line), next, false), want, "{line}");
+    }
+    // The second time says nothing: the first header was removed on purpose, or the name is the user's.
+    assert_eq!(go("int swap2(void);\nint abs(int x);\nint y = abs|", '(', false), None);
+    assert_eq!(go("#include <iostream>\nint main() { std::vector|", '<', true), Some("vector"));
+    assert_eq!(go("#include <vector>\nint main() { std::vector|", '<', true), None);
+    assert_eq!(go("int main() { bool| ", ' ', true), None, "C++ needs no header for bool");
+    // Where it goes.
+    let put = |t: &str, h: &str| { let mut b = Buffer::new(t); let inc = clib::includes(&b); let (p, s) = clib::add(&b, &inc, h); b.edit(p, p, &s); b.text() };
+    assert_eq!(put("#include <stdio.h> // in\n\nint x;", "math.h"), "#include <stdio.h> // in\n#include <math.h>\n\nint x;");
+    assert_eq!(put("// Shalom, task 1\n/* more\n   words */\nint x;", "math.h"), "// Shalom, task 1\n/* more\n   words */\n#include <math.h>\n\nint x;");
+    assert_eq!(put("#include <stdio.h>", "math.h"), "#include <stdio.h>\n#include <math.h>");
+    assert_eq!(put("int x;", "math.h"), "#include <math.h>\n\nint x;");
+    // Offered with the header before it is there.
+    let b = at("#include <stdio.h>\nint main(void) {\n    tru|\n}\n");
+    let mut lx = Lexer::default();
+    let pl = place(&b, &mut lx, b.sel.head, false);
+    let its = instant(&b, &mut lx, b.sel.head, false, &pl);
+    let r = rank(&its, "tru", &HashMap::new());
+    assert_eq!((r[0].item.name.as_str(), r[0].item.include.as_deref()), ("true", Some("<stdbool.h>")));
+    let mut b = b;
+    accept(&mut b, &r[0].item, 40, false);
+    assert!(b.text().starts_with("#include <stdio.h>\n#include <stdbool.h>\nint main"), "{}", b.text());
+    // Every name has one home and one colour.
+    let mut all: Vec<_> = clib::names().map(|n| n.1).collect();
+    let n = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), n, "a name is listed twice");
+    assert!(n > 300, "{n}");
+    let line: Vec<char> = "bool ok = true;".chars().collect();
+    let spans = lex(&line, &State::Code, false).0;
+    assert_eq!((spans[0].tok, spans.iter().find(|s| s.start == 10).unwrap().tok), (Tok::Type, Tok::Keyword));
+}
+#[test]
+fn collapsing_blocks() {
+    use kasi::fold::{self, blocks, hidden};
+    let src = "int f(void) {\n    if (a) {\n        b(\"{\");\n        c();\n    }\n    return 0;\n}\nstruct S {\n    int x;\n};\nint g(void) { return 1; }\nvoid h(void)\n{\n    // }\n    k();\n}\nvoid e(void) {\n}\n";
+    let mut b = Buffer::new(src);
+    let mut lx = Lexer::default();
+    let all = blocks(&b, &mut lx, false);
+    assert_eq!(all.iter().map(|f| f.line).collect::<Vec<_>>(), [0, 1, 7, 12]);
+    let mut folds = vec![all[1], all[0], all[3]];
+    assert_eq!(hidden(&folds, &b), [(1, 5), (13, 14)]);
+    // An edit above moves them along, one line changing inside keeps them, a caret inside opens them.
+    b.edit(0, 0, "// new\n");
+    for c in b.changes.drain(..) { fold::follow(&mut folds, &c) }
+    fold::check(&mut folds, &b);
+    assert_eq!(hidden(&folds, &b), [(2, 6), (14, 15)]);
+    let p = b.pos(15, 4);
+    b.edit_keep(p, p + 1, "kk");
+    for c in b.changes.drain(..) { fold::follow(&mut folds, &c) }
+    fold::check(&mut folds, &b);
+    assert_eq!(folds.len(), 3);
+    b.set_sel(Sel::at(b.pos(3, 0)));
+    fold::check(&mut folds, &b);
+    assert_eq!(hidden(&folds, &b), [(14, 15)]);
+    // Taking the bracket away opens it.
+    let p = b.pos(13, 0);
+    b.edit(p, p + 1, "");
+    for c in b.changes.drain(..) { fold::follow(&mut folds, &c) }
+    assert!(folds.is_empty());
+}
+/// Collapsed blocks survive any edit without hiding the wrong lines.
+#[test]
+fn folds_and_random_edits() {
+    use kasi::fold;
+    for seed in 1..300u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut b = Buffer::new("int f() {\n  if (a) {\n    b;\n    c;\n  }\n}\nint g() {\n  d;\n  e;\n}\n");
+        let mut lx = Lexer::default();
+        let mut folds = fold::blocks(&b, &mut lx, false);
+        for _ in 0..60 {
+            let n = b.len();
+            match r.n(9) {
+                0 => b.newline(true),
+                1 => b.backspace(false),
+                2 => b.delete(false),
+                3 => { b.undo(); }
+                4 => { b.redo(); }
+                5 => b.move_lines(r.n(2) == 0),
+                6 => { let (x, y) = (r.n(n + 1), r.n(n + 1)); b.edit_keep(x.min(y), x.max(y).min(x.min(y) + 9), ["", "z", "}\n{", "\n"][r.n(4)]) }
+                7 => b.vertical(r.n(3) as isize - 1, false),
+                _ => b.set_sel(Sel::at(r.n(n + 1))),
+            }
+            for c in b.changes.drain(..) { lx.invalidate(c.start_lc.0); fold::follow(&mut folds, &c) }
+            fold::check(&mut folds, &b);
+            b.hide(fold::hidden(&folds, &b));
+            for s in b.carets() { assert!(!b.is_hidden(b.line_of(s.head)), "a caret is out of sight, seed {seed}") }
+            for h in &b.hidden { assert!(h.0 > 0 && h.0 <= h.1 && h.1 + 1 < b.lines(), "seed {seed}: {h:?}") }
+            assert!((0..b.rows()).all(|r| b.row_of(b.line_at_row(r)) == r && !b.is_hidden(b.line_at_row(r))));
+            if r.n(6) == 0 { folds = fold::blocks(&b, &mut lx, false); fold::check(&mut folds, &b); b.hide(fold::hidden(&folds, &b)) }
+        }
     }
 }
