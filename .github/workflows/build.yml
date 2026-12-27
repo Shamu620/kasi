@@ -55,6 +55,28 @@ jobs:
           $exe = "$env:LOCALAPPDATA\Programs\Kasi\Kasi.exe"
           $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Kasi.lnk"
           foreach ($f in $exe, $link, "$env:LOCALAPPDATA\Programs\Kasi\clangd\bin\clangd.exe") { if (-not (Test-Path $f)) { throw "Missing after installing: $f" } }
+          # An update as Kasi does it: the installer starts first, waits for Kasi to close, and opens the new one.
+          $old = Start-Process $exe -ArgumentList "`"$PWD\hello.cpp`"" -PassThru
+          Start-Sleep 6
+          $setup = Start-Process dist\Kasi-Setup.exe -ArgumentList "/SILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /KASIUPDATE=yes" -PassThru
+          Start-Sleep 5
+          $old.Refresh()
+          if ($old.HasExited) { throw "The installer closed Kasi by itself instead of waiting" }
+          if ($setup.HasExited) { throw "The installer did not wait for Kasi" }
+          $old.CloseMainWindow() | Out-Null
+          if (-not $setup.WaitForExit(120000)) { throw "The update did not finish" }
+          Start-Sleep 6
+          $new = Get-Process Kasi -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+          if (-not $new) { throw "Kasi did not come back after the update" }
+          if ($new.Id -eq $old.Id -or $new.MainWindowTitle -notlike "*hello.cpp*") { throw "The files were not opened again: $($new.MainWindowTitle)" }
+          "After the update: $($new.MainWindowTitle)"
+          # When it cannot be replaced, the old Kasi must still be there.
+          $setup = Start-Process dist\Kasi-Setup.exe -ArgumentList "/SILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /KASIUPDATE=yes" -PassThru
+          if (-not $setup.WaitForExit(90000)) { throw "The installer waited forever" }
+          $new.Refresh()
+          if ($new.HasExited -or -not (Test-Path $exe)) { throw "A failed update took Kasi away" }
+          $new.CloseMainWindow() | Out-Null
+          if (-not $new.WaitForExit(10000)) { $new.Kill() }
           Start-Process "$env:LOCALAPPDATA\Programs\Kasi\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
           Start-Sleep 3
           foreach ($f in $exe, $link) { if (Test-Path $f) { throw "Left behind after uninstalling: $f" } }

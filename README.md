@@ -61,7 +61,7 @@ It follows each path through a function, early returns included, and stays silen
 
 ![A messy C program before and after formatting](assets/screens/format.png)
 
-**Edit many lines at once, and fold away the rest.** Alt+click puts a cursor on every line you want, and Alt+drag selects a column. Click the arrow beside a function to collapse it.
+**Edit many lines at once, and fold away the rest.** Alt+click puts a cursor on every line you want, and Alt+drag selects a column. Click the arrow beside a function, or a block of comments, to collapse it.
 
 ![Three cursors adding = 0 to three lines of C, and a C++ file with a struct and a function collapsed](assets/screens/editing.png)
 
@@ -73,13 +73,15 @@ It follows each path through a function, early returns included, and stays silen
 
 ![Six of the ten themes, showing C and C++ code](assets/screens/themes.png)
 
+**Stays up to date by itself.** When there is a new version, Kasi tells you. One click gets it, checks that it is exactly the file that was published, and opens Kasi again with your files as you left them, also the unsaved ones.
+
 ## What Kasi is not
 
 Kasi is for writing C and C++ and building it on your own computer. Nothing else, on purpose:
 
 - No plugins, extensions or marketplace
 - No embedded AI! (This is one of the major features that drove me to creating this application)
-- No accounts, telemetry or network access
+- No accounts or telemetry. Kasi goes online for one thing only: asking GitHub whether there is a newer Kasi. It sends nothing about you or your code, and you can switch it off in Settings
 - No other languages: it shows and opens only `.c`, `.cpp` and `.txt` files, so your folders stay tidy
 
 ## Install
@@ -129,6 +131,7 @@ Every push builds and tests it on Windows. To build it yourself, install [Rust](
 |---|---|
 | `src/complete.rs` | Suggestions and their order |
 | `src/buffer.rs`, `src/syntax.rs`, `src/fold.rs` | Text, cursors, undo, highlighting and collapsing |
+| `src/update.rs` | Finding, checking and starting updates |
 | `src/clib.rs` | The C library's names and their headers |
 | `src/checks.rs` | Critical mistakes |
 | `src/lsp.rs`, `src/toolchain.rs`, `src/term.rs` | clangd, the compiler and the terminal |

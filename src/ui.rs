@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh, Left, Right, Down,
+    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh, Left, Right, Down, Update,
 }
 /// Icons are drawn from lines, so they stay sharp at every size and follow the theme.
 pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
@@ -79,6 +79,11 @@ pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
         Icon::Left => l(&[(0.14, -0.3), (-0.16, 0.0), (0.14, 0.3)]),
         Icon::Right => l(&[(-0.14, -0.3), (0.16, 0.0), (-0.14, 0.3)]),
         Icon::Down => l(&[(-0.3, -0.14), (0.0, 0.16), (0.3, -0.14)]),
+        Icon::Update => {
+            l(&[(0.0, -0.42), (0.0, 0.16)]);
+            l(&[(-0.24, -0.06), (0.0, 0.18), (0.24, -0.06)]);
+            l(&[(-0.38, 0.4), (0.38, 0.4)]);
+        }
         Icon::Refresh => {
             let pts = (0..=20).map(|k| { let a = -0.5 + k as f32 * 0.27; at(0.34 * a.cos(), 0.34 * a.sin()) }).collect();
             p.line(pts, st);

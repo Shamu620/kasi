@@ -712,13 +712,38 @@ fn collapsing_blocks() {
     for c in b.changes.drain(..) { fold::follow(&mut folds, &c) }
     assert!(folds.is_empty());
 }
+#[test]
+fn collapsing_comments() {
+    use kasi::fold::{self, blocks, hidden, notes_open};
+    let src = "/* Title\n\n * by me\n */\n#include <x.h>\nint f(void) {\n    // a {\n    // b\n    //     c }\n    x = 1; // d\n    // e\n    // f\n    y(\"\\\n// g\");\n    /* h */ // i\n    /* j\n    k */ z();\n}\n// 1\n// 2\n\n// 3\n// 4\n/* 5 */";
+    let b = Buffer::new(src);
+    let mut lx = Lexer::default();
+    let all = blocks(&b, &mut lx, false);
+    let notes: Vec<_> = all.iter().filter(|f| f.note).copied().collect();
+    // The title, a to c, and 3 to 5. Two lines, code beside it, or text in quotes do not count.
+    assert_eq!(notes.iter().map(|f| (f.line, f.last(&b))).collect::<Vec<_>>(), [(0, 3), (6, 8), (21, 23)]);
+    assert_eq!((0..b.lines()).filter(|l| notes_open(&b, &mut lx, *l, false)).collect::<Vec<_>>(), [0, 6, 21]);
+    assert_eq!(hidden(&notes, &b), [(1, 3), (7, 8), (22, 23)]);
+    // Typing at the end of the line that is seen keeps it; a change inside, or uncommenting that line, opens it.
+    for (line, col, len, text, left) in [(6, 10, 0, "!", 3), (6, 10, 0, "\n", 2), (7, 8, 0, "!", 2), (6, 4, 3, "", 2), (5, 0, 0, "\n\n", 3), (8, 14, 0, "!", 3)] {
+        let mut b = Buffer::new(src);
+        let mut folds = notes.clone();
+        let p = b.pos(line, col);
+        b.edit_keep(p, p + len, text);
+        for c in b.changes.drain(..) { fold::follow(&mut folds, &c) }
+        fold::check(&mut folds, &b);
+        assert_eq!(folds.len(), left, "{line}:{col} {text:?}");
+        b.hide(hidden(&folds, &b));
+        assert_eq!(b.row_of(b.lines() - 1) + 1, b.rows());
+    }
+}
 /// Collapsed blocks survive any edit without hiding the wrong lines.
 #[test]
 fn folds_and_random_edits() {
     use kasi::fold;
     for seed in 1..300u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut b = Buffer::new("int f() {\n  if (a) {\n    b;\n    c;\n  }\n}\nint g() {\n  d;\n  e;\n}\n");
+        let mut b = Buffer::new("int f() {\n  if (a) {\n    // b;\n    // c;\n    // c;\n    c;\n  }\n}\n/* x\n\n y */\nint g() {\n  d;\n  e;\n}\n// 1\n// 2\n// 3");
         let mut lx = Lexer::default();
         let mut folds = fold::blocks(&b, &mut lx, false);
         for _ in 0..60 {
@@ -730,7 +755,7 @@ fn folds_and_random_edits() {
                 3 => { b.undo(); }
                 4 => { b.redo(); }
                 5 => b.move_lines(r.n(2) == 0),
-                6 => { let (x, y) = (r.n(n + 1), r.n(n + 1)); b.edit_keep(x.min(y), x.max(y).min(x.min(y) + 9), ["", "z", "}\n{", "\n"][r.n(4)]) }
+                6 => { let (x, y) = (r.n(n + 1), r.n(n + 1)); b.edit_keep(x.min(y), x.max(y).min(x.min(y) + 9), ["", "z", "}\n{", "\n", "/", "*/", "// q\n"][r.n(7)]) }
                 7 => b.vertical(r.n(3) as isize - 1, false),
                 _ => b.set_sel(Sel::at(r.n(n + 1))),
             }
@@ -738,7 +763,7 @@ fn folds_and_random_edits() {
             fold::check(&mut folds, &b);
             b.hide(fold::hidden(&folds, &b));
             for s in b.carets() { assert!(!b.is_hidden(b.line_of(s.head)), "a caret is out of sight, seed {seed}") }
-            for h in &b.hidden { assert!(h.0 > 0 && h.0 <= h.1 && h.1 + 1 < b.lines(), "seed {seed}: {h:?}") }
+            for h in &b.hidden { assert!(h.0 > 0 && h.0 <= h.1 && h.1 < b.lines(), "seed {seed}: {h:?}") }
             assert!((0..b.rows()).all(|r| b.row_of(b.line_at_row(r)) == r && !b.is_hidden(b.line_at_row(r))));
             if r.n(6) == 0 { folds = fold::blocks(&b, &mut lx, false); fold::check(&mut folds, &b); b.hide(fold::hidden(&folds, &b)) }
         }

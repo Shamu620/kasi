@@ -70,7 +70,10 @@ struct Geo {
 const GUTTER: f32 = 3.4;
 const LONG: usize = 1000;
 /// Whether a block opens on this line with at least one line to hide.
-fn foldable(b: &Buffer, line: usize, spans: &[Span]) -> bool {
+fn foldable(b: &Buffer, lx: &mut crate::syntax::Lexer, line: usize, spans: &[Span], cpp: bool) -> bool {
+    if spans.first().is_some_and(|s| s.tok == Tok::Comment) && crate::fold::notes_open(b, lx, line, cpp) {
+        return true;
+    }
     let text: Vec<char> = b.line_text(line).chars().collect();
     text.contains(&'{') && crate::fold::opens(&text, spans).is_some() && line + 2 < b.lines() && !b.line_text(line + 1).trim_start().starts_with('}')
 }
@@ -560,7 +563,7 @@ impl App {
             return false;
         }
         let spans = t.lx.line(&t.buf, line, t.cpp);
-        t.folds.iter().any(|f| f.line == line) || foldable(&t.buf, line, &spans)
+        t.folds.iter().any(|f| f.line == line) || foldable(&t.buf, &mut t.lx, line, &spans, t.cpp)
     }
 
     fn paint(&mut self, ui: &egui::Ui, g: &Geo, rect: Rect, focus: bool) {
@@ -642,7 +645,7 @@ impl App {
             }
             let spans = if t.plain { vec![] } else { t.lx.line(b, l, t.cpp) };
             let folded = t.folds.iter().find(|f| f.line == l);
-            if folded.is_some() || foldable(b, l, &spans) {
+            if folded.is_some() || foldable(b, &mut t.lx, l, &spans, t.cpp) {
                 // An arrow: down for an open block, right for a collapsed one.
                 let (c, k) = (pos2(g.text.left() - 1.05 * g.cw, y + g.lh * 0.5), g.cw * 0.36);
                 let pts = if folded.is_some() { [vec2(-k * 0.6, -k), vec2(k * 0.6, 0.0), vec2(-k * 0.6, k)] } else { [vec2(-k, -k * 0.6), vec2(0.0, k * 0.6), vec2(k, -k * 0.6)] };
@@ -657,7 +660,7 @@ impl App {
             inner.galley(pos2(g.text.left() + from as f32 * g.cw - g.scroll.x, y + dy), gal, th.text);
             if let Some(f) = folded {
                 // What is hidden here, and whether something in it needs attention.
-                let z = b.line_of(f.close);
+                let z = f.last(b) + 1;
                 let bad = red.iter().any(|r| (l + 1..z).contains(r));
                 let n = z - l - 1;
                 let c = if bad { th.error } else { th.dim };

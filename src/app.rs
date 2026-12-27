@@ -8,6 +8,7 @@ use crate::syntax::{self, Lexer};
 use crate::theme::{self, Theme};
 use crate::term::{self, Term};
 use crate::toolchain::{self, Built, Mode, Toolchain};
+use crate::update::{self, Fetch, Release, Trouble};
 use crate::ui::{self, Icon, Tree};
 use egui::{self, Key, Modifiers, RichText};
 use serde_json::{Value, json};
@@ -163,6 +164,18 @@ enum Panel {
     Run,
     Shell,
 }
+/// Where an update stands.
+enum Update {
+    None,
+    /// Asked GitHub; true if the user is waiting for the answer.
+    Looking(Receiver<Result<Option<Release>, Trouble>>, bool),
+    Found(Release),
+    Getting(Fetch, Release),
+    Ready(PathBuf, Release),
+    Trouble(Trouble, Release),
+    /// The installer is waiting for this window to close.
+    Going,
+}
 #[derive(Clone)]
 enum Modal {
     CloseTab(u64),
@@ -242,6 +255,13 @@ pub struct App {
     worker: Option<std::thread::JoinHandle<()>>,
     mem: Arc<(AtomicU64, AtomicU64, AtomicU32)>,
     quitting: bool,
+    update: Update,
+    /// The card about it is open; otherwise there is only a button at the bottom.
+    update_card: bool,
+    /// Something was typed or clicked since "Update now", so ask before restarting.
+    touched: bool,
+    /// When to look for a new version, and how often there was no internet so far.
+    look_at: Option<(Instant, u32)>,
     pub ctx: egui::Context,
     title: String,
     pub back: Vec<(PathBuf, usize)>,
@@ -361,6 +381,10 @@ impl App {
             worker: Some(worker),
             mem,
             quitting: false,
+            update: Update::None,
+            update_card: false,
+            touched: false,
+            look_at: None,
             ctx: ctx.clone(),
             title: String::new(),
             back: vec![],
@@ -391,20 +415,26 @@ impl App {
         app.active = app.tabs.iter().position(|t| t.path == front).unwrap_or(0);
         app.settings.files = seen;
         app.recover();
+        if !app.settings.updating.is_empty() {
+            // After an update the same tab is in front, also when others had unsaved text to bring back.
+            if let Some(i) = app.tabs.iter().position(|t| t.path.is_some() && t.path == front) { app.active = i }
+        }
         for f in files {
             app.open(&std::path::absolute(&f).unwrap_or(f));
         }
         if app.tabs.is_empty() {
             app.new_file(true);
         }
+        app.after_update();
         app
     }
     fn recover(&mut self) {
         let mut sys = sysinfo::System::new().ok();
         let me = std::process::id();
         let dir = self.dir.clone();
+        let left = std::mem::take(&mut self.settings.left);
         let list = Backup::recover(&dir, |pid| {
-            if pid == me {
+            if pid == me || pid == left {
                 return false;
             }
             let p = sysinfo::Pid::from_u32(pid);
@@ -869,7 +899,7 @@ impl App {
             return;
         }
         let all = crate::fold::blocks(&t.buf, &mut t.lx, t.cpp);
-        let f = all.iter().find(|f| f.line == here).or_else(|| if line.is_none() { all.iter().rev().find(|f| f.open < head && head <= f.close) } else { None });
+        let f = all.iter().find(|f| f.line == here).or_else(|| if line.is_none() { all.iter().rev().find(|f| f.open < head && head <= f.close + usize::from(f.note)) } else { None });
         let Some(f) = f.copied() else { return };
         t.folds.push(f);
         self.leave_hidden(&[f]);
@@ -879,8 +909,8 @@ impl App {
         let i = self.active;
         let t = &mut self.tabs[i];
         for f in folds {
-            let last = t.buf.line_of(f.close);
-            let inside = |p: usize| (f.line + 1..last).contains(&t.buf.line_of(p));
+            let last = f.last(&t.buf);
+            let inside = |p: usize| (f.line + 1..=last).contains(&t.buf.line_of(p));
             if t.buf.carets().iter().any(|s| inside(s.head) || inside(s.anchor)) {
                 let to = t.buf.line_end(f.line);
                 t.buf.set_sel(Sel::at(to));
@@ -890,6 +920,20 @@ impl App {
         self.close_popups();
         self.refold(i);
     }
+    /// Every block of comments; what else is collapsed stays so.
+    fn fold_notes(&mut self) {
+        let t = &mut self.tabs[self.active];
+        if t.plain {
+            return;
+        }
+        let all: Vec<_> = crate::fold::blocks(&t.buf, &mut t.lx, t.cpp).into_iter().filter(|f| f.note && !t.folds.iter().any(|g| g.line == f.line)).collect();
+        if all.is_empty() {
+            return self.say("There are no comments of three lines or more to collapse");
+        }
+        t.folds.extend(&all);
+        self.leave_hidden(&all);
+        self.tabs[self.active].reveal = Reveal::Near;
+    }
     fn fold_all(&mut self, close: bool) {
         let t = &mut self.tabs[self.active];
         t.folds.clear();
@@ -897,7 +941,7 @@ impl App {
             // The outermost blocks: whole functions and structs.
             let mut end = 0;
             for f in crate::fold::blocks(&t.buf, &mut t.lx, t.cpp) {
-                if f.open >= end {
+                if f.open >= end && !f.note {
                     end = f.close;
                     t.folds.push(f);
                 }
@@ -1843,6 +1887,7 @@ impl App {
             Cmd::Fold => self.fold(None, None),
             Cmd::Unfold => self.fold(None, Some(false)),
             Cmd::FoldAll => self.fold_all(true),
+            Cmd::FoldNotes => self.fold_notes(),
             Cmd::UnfoldAll => self.fold_all(false),
             Cmd::CaretUp => self.carets(|b| b.add_line_caret(false)),
             Cmd::CaretDown => self.carets(|b| b.add_line_caret(true)),
@@ -1858,6 +1903,8 @@ impl App {
             Cmd::Sidebar => self.settings.sidebar = !self.settings.sidebar,
             Cmd::Settings => self.show_settings = !self.show_settings,
             Cmd::Palette => { self.palette = Some(Default::default()); self.palette_new = true; self.close_popups() }
+            Cmd::Update => self.look(true),
+            Cmd::News => update::browse(update::page()),
             Cmd::Bigger => self.zoom(1.0),
             Cmd::Smaller => self.zoom(-1.0),
             Cmd::NextTheme => {
@@ -2398,8 +2445,9 @@ impl App {
                 s(ui, &format!("Line {}, column {}{}", l + 1, col + 1, if many > 1 { format!("   {many} cursors, Esc for one") } else if sel > 0 { format!(" ({sel} selected)") } else { String::new() }));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
-                    if self.status.1.elapsed() < Duration::from_secs(8) {
+                    if !self.status.0.is_empty() && self.status.1.elapsed() < Duration::from_secs(8) {
                         ui.add(egui::Label::new(RichText::new(&self.status.0).size(12.5)).truncate());
+                    } else if self.update_button(ui) {
                     } else if self.tc.is_none() {
                         ui.add(egui::Label::new(RichText::new("No compiler found. Choose one in Settings").color(th.warn).size(12.5)).truncate());
                     }
@@ -2544,6 +2592,17 @@ impl App {
             ui.label(RichText::new("Smart completion").color(self.theme.accent));
             restart |= ui.checkbox(&mut self.settings.clangd, "Use clangd (off = light mode, least memory)").changed();
             if self.settings.clangd && ui.button("Restart clangd").clicked() { restart = true }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Updates").color(self.theme.accent));
+            ui.checkbox(&mut self.settings.updates, "Tell me when there is a new Kasi").on_hover_text("Kasi asks GitHub once after it starts. Nothing about you or your code is sent");
+            ui.horizontal(|ui| {
+                if ui.button("Check now").clicked() { self.look(true) }
+                ui.label(RichText::new(match &self.update {
+                    Update::Looking(..) => "Looking...".into(),
+                    Update::Found(r) => format!("Kasi {} is here", update::short(r.version)),
+                    _ => format!("This is Kasi {}", update::NOW),
+                }).color(self.theme.dim));
+            });
         });
         self.show_settings = open;
         if !open { self.focus_editor = true }
@@ -2707,6 +2766,240 @@ impl App {
     pub fn modal_open(&self) -> bool {
         self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some() || self.rename.is_some()
     }
+    // ---- updates ----
+    /// Right after starting: say how the last update went, then plan the look for the next.
+    fn after_update(&mut self) {
+        let was = std::mem::replace(&mut self.settings.version, update::NOW.into());
+        let now = update::version(update::NOW);
+        let wanted = update::version(&std::mem::take(&mut self.settings.updating));
+        if wanted.is_some() && wanted > now {
+            self.say("The update did not finish, so nothing has changed. You can try it again");
+        } else if update::version(&was).is_some_and(|w| Some(w) < now) {
+            self.say(format!("Welcome to Kasi {}! Everything is where you left it", now.map(update::short).unwrap_or_default()));
+        }
+        if update::version(&was) != now {
+            let dir = self.dir.clone();
+            std::thread::spawn(move || update::tidy(&dir));
+        }
+        if self.settings.updates && update::installed() {
+            // Opening files and starting clangd come first.
+            self.look_at = Some((Instant::now() + Duration::from_secs(4), 0));
+            self.ctx.request_repaint_after(Duration::from_millis(4050));
+        }
+    }
+    /// Ask GitHub for the newest version. `asked`: the user wants an answer either way.
+    fn look(&mut self, asked: bool) {
+        match self.update {
+            Update::None | Update::Trouble(..) => {}
+            Update::Looking(..) => return,
+            _ => return self.update_card = true,
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check(update::version(update::NOW).unwrap_or_default()));
+            ctx.request_repaint();
+        });
+        self.update = Update::Looking(rx, asked);
+        if asked { self.say("Looking for a new version") }
+    }
+    fn poll_update(&mut self) {
+        if let Some((at, _)) = self.look_at {
+            let left = at.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                self.ctx.request_repaint_after(left + Duration::from_millis(20));
+            } else if self.settings.updates && matches!(self.update, Update::None) {
+                self.look(false);
+            }
+        }
+        match &self.update {
+            Update::Looking(rx, asked) => {
+                let asked = *asked;
+                let r = match rx.try_recv() {
+                    Ok(r) => r,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(_) => Err(Trouble::Offline),
+                };
+                let tries = self.look_at.take().map(|l| l.1);
+                self.update = Update::None;
+                match r {
+                    Ok(Some(r)) => {
+                        let v = update::short(r.version);
+                        // The card comes up by itself once for each version. After that the button is enough.
+                        if asked || self.settings.announced != v { self.update_card = true }
+                        self.settings.announced = v;
+                        self.update = Update::Found(r);
+                    }
+                    Ok(None) => {
+                        if asked { self.say(format!("You have the newest Kasi, {}", update::NOW)) }
+                        let dir = self.dir.clone();
+                        std::thread::spawn(move || update::tidy(&dir));
+                    }
+                    Err(_) => {
+                        if asked { self.say("Kasi could not reach GitHub. Is the internet on?") }
+                        // Not connected yet: look again after 1, 5 and then every 15 minutes, until it works once.
+                        if let Some(n) = tries {
+                            let wait = [60, 300, 900][(n as usize).min(2)];
+                            self.look_at = Some((Instant::now() + Duration::from_secs(wait), n + 1));
+                        }
+                    }
+                }
+            }
+            Update::Getting(f, r) => {
+                let (r, got) = match f.rx.try_recv() {
+                    Ok(x) => (r.clone(), x),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(_) => (r.clone(), Err(Trouble::Offline)),
+                };
+                match got {
+                    Ok(p) => {
+                        self.update = Update::Ready(p, r);
+                        // Nothing was going on, so carry straight on. Otherwise the user picks the moment.
+                        if !self.touched && !self.busy() { self.restart_into() } else { self.update_card = true }
+                    }
+                    Err(t) => { self.update = Update::Trouble(t, r); self.update_card = true }
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Closing now would get in the way of something.
+    fn busy(&self) -> bool {
+        self.run.running() || self.building.is_some() || self.deleting.is_some() || self.modal_open()
+    }
+    fn start_update(&mut self, r: Release) {
+        self.focus_editor = true;
+        if !update::installed() {
+            self.update = Update::Found(r);
+            self.update_card = false;
+            return update::browse(update::page());
+        }
+        let ctx = self.ctx.clone();
+        self.touched = false;
+        self.update_card = true;
+        self.update = Update::Getting(update::fetch(&self.dir, &r, move || ctx.request_repaint()), r);
+    }
+    /// Hand over to the installer, which waits for this window to close.
+    fn restart_into(&mut self) {
+        let Update::Ready(p, r) = &self.update else { return };
+        let (p, r) = (p.clone(), r.clone());
+        if update::others() {
+            self.update = Update::Trouble(Trouble::Twice, r);
+            return self.update_card = true;
+        }
+        if let Err(t) = update::install(&p, &r) {
+            self.update = Update::Trouble(t, r);
+            self.update_card = true;
+            return;
+        }
+        self.settings.updating = update::short(r.version);
+        self.settings.left = std::process::id();
+        self.update = Update::Going;
+        let ctx = self.ctx.clone();
+        self.quit(&ctx);
+    }
+    /// The small button in the bottom bar, for when the card was put away.
+    fn update_button(&mut self, ui: &mut egui::Ui) -> bool {
+        let th = self.theme;
+        let text = match &self.update {
+            _ if self.update_card => return false,
+            Update::Found(r) => format!("Kasi {} is here", update::short(r.version)),
+            Update::Getting(f, _) => format!("Getting the new Kasi, {}%", f.done.load(Ordering::Relaxed) / 10),
+            Update::Ready(..) => "The new Kasi is ready".into(),
+            _ => return false,
+        };
+        let g = ui.painter().layout_no_wrap(text, egui::FontId::proportional(12.5), th.bg);
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 34.0, 20.0), egui::Sense::click());
+        ui.painter().rect_filled(r, 10.0, if resp.hovered() { th.accent.gamma_multiply(0.85) } else { th.accent });
+        ui::icon(ui.painter(), Icon::Update, r.left_center() + egui::vec2(14.0, 0.0), 10.0, th.bg);
+        ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y * 0.5), g, th.bg);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { self.update_card = true; self.focus_editor = true }
+        true
+    }
+    /// A card in the corner. The editor stays usable beside it.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.update_card || self.covered() {
+            return;
+        }
+        let th = self.theme;
+        #[derive(PartialEq)]
+        enum Do { Start, Restart, Hide, Page }
+        let mut todo = None;
+        let main = |ui: &mut egui::Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).size(14.0).color(th.bg)).fill(th.accent).corner_radius(8.0).min_size(egui::vec2(0.0, 32.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        let quiet = |ui: &mut egui::Ui, t: &str| ui.add(egui::Button::new(RichText::new(t).size(14.0).color(th.dim)).fill(egui::Color32::TRANSPARENT).corner_radius(8.0).min_size(egui::vec2(0.0, 32.0))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        egui::Area::new(egui::Id::unique("update")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, [-22.0, -44.0]).show(ctx, |ui| {
+            card(th).fill(th.panel).stroke(egui::Stroke::new(1.0, th.accent)).shadow(shadow()).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                ui.set_width(320.0);
+                ui.spacing_mut().button_padding.x = 14.0;
+                let head = |ui: &mut egui::Ui, t: String| { ui.label(RichText::new(t).size(18.0).color(th.text)); ui.add_space(4.0) };
+                let say = |ui: &mut egui::Ui, t: &str| { ui.label(RichText::new(t).size(13.5).color(th.dim)); ui.add_space(10.0) };
+                match &self.update {
+                    Update::Found(r) => {
+                        head(ui, format!("Kasi {} is here!", update::short(r.version)));
+                        if r.news.is_empty() {
+                            say(ui, "It is better than the one you have.");
+                        } else {
+                            for n in &r.news {
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 16.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.0, th.accent);
+                                    ui.add(egui::Label::new(RichText::new(n).size(13.5).color(th.text)).wrap());
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+                        say(ui, "One click and it's yours. Your files, tabs and settings will be right where you left them.");
+                        ui.horizontal(|ui| {
+                            if main(ui, "Update now") { todo = Some(Do::Start) }
+                            if quiet(ui, "Later") { todo = Some(Do::Hide) }
+                        });
+                    }
+                    Update::Getting(f, r) => {
+                        head(ui, format!("Getting Kasi {} for you", update::short(r.version)));
+                        say(ui, "Keep coding if you like.");
+                        let part = f.done.load(Ordering::Relaxed) as f32 / 1000.0;
+                        let (b, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+                        ui.painter().rect_filled(b, 3.0, th.line);
+                        ui.painter().rect_filled(egui::Rect::from_min_size(b.min, egui::vec2(b.width() * part.max(0.02), b.height())), 3.0, th.accent);
+                        ui.add_space(10.0);
+                        if quiet(ui, "Hide") { todo = Some(Do::Hide) }
+                    }
+                    Update::Ready(_, r) => {
+                        head(ui, format!("Kasi {} is ready", update::short(r.version)));
+                        say(ui, if self.run.running() || self.shell.running() { "Kasi restarts and brings back your files, also the unsaved ones. A program or terminal that is running here will stop." } else { "Kasi restarts and brings back your files, also the unsaved ones." });
+                        ui.horizontal(|ui| {
+                            if main(ui, "Restart now") { todo = Some(Do::Restart) }
+                            if quiet(ui, "When I'm done") { todo = Some(Do::Hide) }
+                        });
+                    }
+                    Update::Trouble(t, _) => {
+                        head(ui, "The update has to wait".into());
+                        say(ui, t.words());
+                        ui.horizontal(|ui| {
+                            if *t == Trouble::Blocked { if main(ui, "Open Kasi's page") { todo = Some(Do::Page) } } else if main(ui, "Try again") { todo = Some(Do::Start) }
+                            if quiet(ui, "Later") { todo = Some(Do::Hide) }
+                        });
+                    }
+                    _ => {}
+                }
+            });
+        });
+        if todo.is_some() { self.focus_editor = true }
+        match todo {
+            Some(Do::Start) => match std::mem::replace(&mut self.update, Update::None) {
+                Update::Found(r) | Update::Trouble(_, r) => self.start_update(r),
+                u => self.update = u,
+            },
+            Some(Do::Restart) => self.restart_into(),
+            Some(Do::Hide | Do::Page) => {
+                self.update_card = false;
+                if todo == Some(Do::Page) { update::browse(update::page()) }
+                if let Update::Trouble(_, r) = &self.update { self.update = Update::Found(r.clone()) }
+            }
+            None => {}
+        }
+        if matches!(self.update, Update::None | Update::Looking(..) | Update::Going) { self.update_card = false }
+    }
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2760,8 +3053,8 @@ pub fn shadow() -> egui::Shadow {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
-    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Fold, Unfold, FoldAll, UnfoldAll, CaretUp, CaretDown, NextSame, AllSame, Definition, Back, Find, Replace, Line,
-    Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment,
+    New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Fold, Unfold, FoldAll, FoldNotes, UnfoldAll, CaretUp, CaretDown, NextSame, AllSame, Definition, Back, Find, Replace, Line,
+    Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment, Update, News,
 }
 const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Run", "F5", Cmd::Run),
@@ -2776,6 +3069,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Collapse or expand block", "Ctrl+Shift+[", Cmd::Fold),
     ("Expand block", "Ctrl+Shift+]", Cmd::Unfold),
     ("Collapse all functions", "", Cmd::FoldAll),
+    ("Collapse all comments", "", Cmd::FoldNotes),
     ("Expand everything", "", Cmd::UnfoldAll),
     ("Add a cursor above", "Ctrl+Alt+Up", Cmd::CaretUp),
     ("Add a cursor below", "Ctrl+Alt+Down", Cmd::CaretDown),
@@ -2799,6 +3093,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Show or hide files", "Ctrl+B", Cmd::Sidebar),
     ("Bigger text", "Ctrl++", Cmd::Bigger),
     ("Smaller text", "Ctrl+-", Cmd::Smaller),
+    ("Check for updates", "", Cmd::Update),
+    ("What's new in Kasi", "", Cmd::News),
 ];
 
 impl App {
@@ -2808,6 +3104,7 @@ impl App {
         self.poll();
         self.poll_build();
         self.poll_delete();
+        self.poll_update();
         let a = self.active;
         self.tabs[a].check();
         self.backups();
@@ -2849,6 +3146,15 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.modal = Some(Modal::Quit);
         }
+        if let Update::Getting(..) = self.update {
+            // Presses on the card itself do not count.
+            let card = self.update_card.then(|| egui::AreaState::load(&ctx, egui::Id::unique("update")).map(|a| a.rect())).flatten();
+            self.touched |= ctx.input(|i| i.events.iter().any(|e| match e {
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. } => true,
+                egui::Event::PointerButton { pressed: true, pos, .. } => card.is_none_or(|c| !c.contains(*pos)),
+                _ => false,
+            }));
+        }
         self.shortcuts(&ctx);
 
         let th = self.theme;
@@ -2880,6 +3186,7 @@ impl App {
         if self.show_settings {
             self.settings_window(&ctx);
         }
+        self.update_window(&ctx);
         self.modals(&ctx);
         self.palette_window(&ctx);
         self.making_window(&ctx);
@@ -2894,11 +3201,22 @@ impl App {
     }
     /// Save what must survive and stop everything we started.
     pub fn exit(&mut self) {
+        if let Update::Getting(f, _) = std::mem::replace(&mut self.update, Update::None) {
+            f.end();
+        } else if self.settings.left == std::process::id() {
+            self.update = Update::Going;
+        }
         self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         self.settings.active = self.active;
-        // Everything was saved or knowingly discarded.
+        let pid = std::process::id();
         for t in &self.tabs {
-            self.job(Job::Remove(std::process::id(), t.id));
+            // For an update, unsaved text is kept aside and put back by the new version.
+            // Otherwise everything was saved or knowingly discarded.
+            if matches!(self.update, Update::Going) && t.buf.dirty() && !(t.path.is_none() && t.buf.is_empty()) {
+                self.job(Job::Save(Backup { pid, id: t.id, path: t.path.clone(), cpp: t.cpp, text: t.buf.disk_text() }));
+            } else {
+                self.job(Job::Remove(pid, t.id));
+            }
         }
         self.job(Job::Settings(Box::new(self.settings.clone())));
         self.jobs = None;

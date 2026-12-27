@@ -315,6 +315,11 @@ impl Lexer {
     pub fn invalidate(&mut self, line: usize) {
         self.states.truncate(line + 1);
     }
+    /// Whether a line begins inside a "/* ... */" that was opened above it.
+    pub fn in_comment(&mut self, b: &Buffer, line: usize, cpp: bool) -> bool {
+        self.line(b, line, cpp);
+        self.states[line] == State::Block
+    }
     pub fn line(&mut self, b: &Buffer, line: usize, cpp: bool) -> Vec<Span> {
         if self.states.is_empty() {
             self.states.push(State::Code);

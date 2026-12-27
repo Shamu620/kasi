@@ -17,3 +17,4 @@ mod ui;
 mod view;
 pub mod window;
 pub mod store;
+pub mod update;

@@ -34,10 +34,19 @@ pub struct Settings {
     /// Window size when not maximized, and whether it was maximized.
     pub size: [f32; 2],
     pub maximized: bool,
+    /// Look for a newer Kasi once after starting.
+    pub updates: bool,
+    /// The version that ran last, and the one an update was started for.
+    pub version: String,
+    pub updating: String,
+    /// The Kasi that closed itself for that update; its unsaved text is taken over at once.
+    pub left: u32,
+    /// The version already announced with a card; after that only the button at the bottom stays.
+    pub announced: String,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, guard: true, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false }
+        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, guard: true, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false, updates: true, version: String::new(), updating: String::new(), left: 0, announced: String::new() }
     }
 }
 impl Settings {
