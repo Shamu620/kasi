@@ -196,6 +196,10 @@ fn critical_mistakes_are_found_when_building() {
     let none = titles("ret.cpp", "int f(int a) {\n    if (a) return 1;\n}\nint main() { return f(1); }\n");
     assert_eq!(none.len(), 1, "{none:?}");
     assert_eq!(titles("said.c", &format!("{head}int main(void) {{\n    int n = 0;\n    scanf(\"%d\", n); // kasi: ok\n    printf(\"%d\", n);\n    return 0;\n}}\n")), []);
+    // A list grown inside a function: one message, on the line that causes it, wherever GCC notices.
+    let grow = titles("grow.c", &format!("{head}void add(int list[], size_t *n, int x) {{\n    int *more = realloc(list, (*n + 1) * sizeof(int));\n    if (more == NULL) return;\n    more[(*n)++] = x;\n    list = more;\n}}\nint main(void) {{\n    int *all = NULL;\n    size_t n = 0;\n    for (int i = 0; i < 3; i++) add(all, &n, i);\n    printf(\"%zu\", n);\n    return 0;\n}}\n"));
+    assert!(grow.contains(&(7, "The caller of add never gets this new list".to_string())), "{grow:?}");
+    assert!(grow.iter().all(|g| g.0 == 7 || g.0 == 4), "{grow:?}");
     // Only GCC's analyzer can see this one: memory for 2 numbers, 3 used, in two functions.
     let deep = titles("deep.c", &format!("{head}static void fill(int *p) {{\n    p[2] = 5;\n}}\nint main(void) {{\n    int *p = malloc(2 * sizeof(int));\n    if (p == NULL) return 1;\n    fill(p);\n    printf(\"%d\", p[0]);\n    free(p);\n    return 0;\n}}\n"));
     if !deep.iter().any(|x| x.1.contains("past the end")) {

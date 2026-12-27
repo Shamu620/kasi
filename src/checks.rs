@@ -23,6 +23,8 @@ pub struct Critical {
     pub cols: (usize, usize),
     pub kind: Kind,
     pub var: String,
+    /// Another name for the same memory, as the compiler may call it.
+    pub was: String,
     /// One short line.
     pub title: String,
     /// Why it matters and what to do.
@@ -111,6 +113,8 @@ struct Func {
     params: Vec<String>,
     /// Parameters passed by reference: assigning to them reaches the caller.
     refs: BTreeSet<String>,
+    /// Parameters that are a plain copy of an address, such as "int *p" or "int list[]".
+    copies: BTreeSet<String>,
     body: R,
 }
 
@@ -170,6 +174,8 @@ struct Var {
     bits: u8,
     at: usize,
     res: Res,
+    /// The name it had before it was handed to this one.
+    was: String,
 }
 type Vars = BTreeMap<String, Var>;
 
@@ -289,7 +295,8 @@ fn functions(t: &[T], pair: &[usize]) -> Vec<Func> {
                     break;
                 }
             }
-            let (mut params, mut refs) = (vec![], BTreeSet::new());
+            let (mut params, mut refs, mut copies) = (vec![], BTreeSet::new(), BTreeSet::new());
+            let mut address = false;
             let mut last: Option<usize> = None;
             let mut byref = false;
             let mut k = pair[close] + 1;
@@ -299,18 +306,26 @@ fn functions(t: &[T], pair: &[usize]) -> Vec<Func> {
                         let n = last.take().map_or(String::new(), |l| t[l].s.clone());
                         if byref {
                             refs.insert(n.clone());
+                        } else if address {
+                            copies.insert(n.clone());
                         }
+                        address = false;
                         params.push(n);
                         byref = false;
                     }
-                    "(" | "[" => k = pair[k],
+                    "(" => k = pair[k],
+                    "[" => {
+                        address = true;
+                        k = pair[k];
+                    }
+                    "*" => address = true,
                     "&" | "&&" => byref = true,
                     _ if t[k].name => last = Some(k),
                     _ => {}
                 }
                 k += 1;
             }
-            out.push(Func { name: t[name].s.clone(), params, refs, body: (i, pair[i]) });
+            out.push(Func { name: t[name].s.clone(), params, refs, copies, body: (i, pair[i]) });
             i = pair[i] + 1;
         } else {
             // struct, class, namespace, array of values: look inside for methods.
@@ -340,7 +355,7 @@ fn run(file: &File, f: usize, probe: Option<&str>, depth: usize) -> (bool, Vec<C
     };
     let mut vars = Vars::new();
     if let Some(p) = probe {
-        vars.insert(p.into(), Var { bits: OPEN, at: body.0, res: Res::File });
+        vars.insert(p.into(), Var { bits: OPEN, at: body.0, res: Res::File, was: String::new() });
         // Order does not matter for this question, so read it straight through.
         let mut v = Some(vars);
         let mut i = body.0 + 1;
@@ -674,7 +689,7 @@ impl Check<'_> {
         }
         let t = &self.t[at];
         let cols = (t.col, t.col + t.s.chars().count());
-        self.out.entry((at, kind)).or_insert(Critical { line: t.line, cols, kind, var: var.into(), title, help });
+        self.out.entry((at, kind)).or_insert(Critical { line: t.line, cols, kind, var: var.into(), was: String::new(), title, help });
     }
     fn leak(&mut self, k: &str, x: &Var, at: usize, end: bool) {
         if x.bits & OPEN == 0 || x.bits & (CLOSED | AWAY) != 0 {
@@ -705,7 +720,17 @@ impl Check<'_> {
         } else {
             (title, format!("Add {fix} when you are done with it."))
         };
-        self.report(x.at, kind, k, title, format!("{why} {todo}"));
+        if self.funcs[self.f].copies.contains(k) && !ever && !x.res.stream() {
+            // The usual surprise with lists that grow inside a function.
+            let f = self.funcs[self.f].name.clone();
+            self.report(x.at, kind, k, format!("The caller of {f} never gets this new {k}"),
+                format!("{k} is {f}'s own copy of the address, so changing it here changes nothing for the caller. When {f} ends, the new address is lost and its memory can never be freed. Return the new address, or have {f} take the address of the caller's pointer."));
+        } else {
+            self.report(x.at, kind, k, title, format!("{why} {todo}"));
+        }
+        if let Some(c) = self.out.get_mut(&(x.at, kind)) {
+            c.was = x.was.clone();
+        }
     }
     /// Closed further down in the same function, just not on this path.
     fn closes_later(&self, k: &str, at: usize) -> bool {
@@ -976,8 +1001,8 @@ impl Check<'_> {
                                 }
                                 if let Some(old) = self.names((i + 2, e)) {
                                     if old == n {
-                                        // Still the same owner; for a parameter that is the caller.
-                                        if v.contains_key(&n) || self.funcs[self.f].params.contains(&n) {
+                                        // Still the same owner. But a parameter is only a copy: the caller keeps the old address.
+                                        if v.contains_key(&n) || !self.funcs[self.f].copies.contains(&n) {
                                             i += 1;
                                             continue;
                                         }
@@ -986,7 +1011,7 @@ impl Check<'_> {
                                     }
                                 }
                             }
-                            later.push((after, n, Var { bits: OPEN | NULL, at: self.owner(i, r.0), res }));
+                            later.push((after, n, Var { bits: OPEN | NULL, at: self.owner(i, r.0), res, was: String::new() }));
                         }
                     }
                     None if self.starts(i, r.0) && self.s(r.0.wrapping_sub(1)) != "return" => {
@@ -1161,6 +1186,17 @@ impl Check<'_> {
         if !v.contains_key(&n) && !v.contains_key(&elems) {
             return;
         }
+        // "list = bigger;" where list is a parameter: list looks after it from here on.
+        if i == r.0 + 2 && i + 1 == r.1 && self.s(r.0 + 1) == "=" && self.funcs[self.f].copies.contains(self.s(r.0)) && self.last_use(&n, i) {
+            let to = self.s(r.0).to_string();
+            if self.mine(&to) && !self.declared.iter().any(|d| d.contains(&to)) {
+                if let Some(x) = v.get(&n).cloned().filter(|x| x.bits & OPEN != 0 && x.bits & (CLOSED | AWAY) == 0) {
+                    v.remove(&n);
+                    v.insert(to, Var { at: r.0, was: n, ..x });
+                    return;
+                }
+            }
+        }
         let next = self.s(i + 1).to_string();
         let prev = if i > r.0 { self.s(i - 1).to_string() } else { String::new() };
         // Which call's brackets is it in, if any?
@@ -1275,6 +1311,11 @@ impl Check<'_> {
             self.away(&n, v);
         }
     }
+    /// The name is never freed here, nor handed on after this point.
+    fn last_use(&self, n: &str, at: usize) -> bool {
+        let (a, b) = self.funcs[self.f].body;
+        !self.closes_later(n, a) && (at + 1..b).all(|k| self.s(k) != n || matches!(self.s(k + 1), "[" | "->" | "."))
+    }
     /// The value after this "=" is a fresh fopen, malloc or new.
     fn assigned_open(&self, eq: usize, end: usize) -> bool {
         (eq + 1..end).any(|k| (FILE_OPEN.contains(&self.s(k)) || MEM_OPEN.contains(&self.s(k)) || (self.cpp && self.s(k) == "new" || matches!(self.s(k), "popen" | "_popen" | "opendir"))) && self.assign(k, eq.saturating_sub(1)) == Some(eq))
@@ -1318,8 +1359,8 @@ pub fn explain(flag: &str, text: &str) -> Option<(&'static str, &'static str)> {
         "double-free" => ("This memory is freed twice", "The second time can crash the program or corrupt its memory. Free it only once."),
         "double-fclose" => ("This file is closed twice", "The second time can crash the program. Close it only once."),
         "use-after-free" => ("This memory is used after it was freed", "It no longer belongs to your program. Use it first, and free it last."),
-        "file-leak" => ("A file is left open here", "On this path the function ends without fclose. Close the file before every return."),
-        "malloc-leak" => ("Memory is never freed on this path", "The function ends without free. Free the memory before every return."),
+        "file-leak" => ("This file is never closed", "On at least one path the program loses track of it while it is still open. Call fclose before that happens."),
+        "malloc-leak" => ("This memory is never freed", "On at least one path the program loses its address before calling free, so it can never be given back."),
         "nonnull" => ("A NULL pointer is used here", "Nothing is stored behind NULL, so the program will crash. Give it a real address first, and check it."),
         "out-of-bounds" | "array-bounds" | "array-bounds-pointer-arithmetic" => ("This goes past the end of an array", "An array of n items ends at index n - 1. Anything beyond belongs to something else."),
         "stringop-overflow" | "format-overflow" | "fortify-source" => ("This writes more than fits", "The extra characters overwrite other memory. Make the array bigger, and remember the ending '\\0'."),
@@ -1344,7 +1385,7 @@ pub fn from_compiler(line: usize, col: usize, message: &str) -> Option<Critical>
     let (title, help) = explain(flag_of(message)?, message)?;
     let plain = message.rfind(" [-W").map_or(message, |k| &message[..k]);
     let plain = plain.rfind(" [CWE").map_or(plain, |k| &plain[..k]);
-    Some(Critical { line, cols: (col, col + 1), kind: Kind::Compiler, var: String::new(), title: title.into(), help: format!("{help}\nCompiler: {plain}") })
+    Some(Critical { line, cols: (col, col + 1), kind: Kind::Compiler, var: String::new(), was: String::new(), title: title.into(), help: format!("{help}\nCompiler: {plain}") })
 }
 /// Add the compiler's findings to ours, without saying the same thing twice.
 pub fn combine(own: Vec<Critical>, more: Vec<Critical>) -> Vec<Critical> {
@@ -1353,7 +1394,7 @@ pub fn combine(own: Vec<Critical>, more: Vec<Critical>) -> Vec<Critical> {
         let same = |c: &Critical| {
             let base = c.var.trim_end_matches("[]");
             // GCC reports a leak where the function ends, we report it where it began.
-            (c.kind != Kind::Compiler && !base.is_empty() && m.help.contains(&format!("'{base}'"))) || (c.line == m.line && (c.kind == Kind::Compiler || c.cols.0 == m.cols.0))
+            (c.kind != Kind::Compiler && !base.is_empty() && (m.help.contains(&format!("'{base}'")) || !c.was.is_empty() && m.help.contains(&format!("'{}'", c.was)))) || (c.line == m.line && (c.kind == Kind::Compiler || c.cols.0 == m.cols.0))
         };
         if !all.iter().any(same) {
             all.push(m);

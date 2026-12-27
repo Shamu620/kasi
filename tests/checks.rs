@@ -120,6 +120,40 @@ fn correct_programs_are_left_alone() {
     // main stops early on an error: the system cleans up.
     quiet("int main(void) {\n int *p = malloc(4);\n if (!p) return 1;\n FILE *f = fopen(\"x\", \"r\");\n if (!f) return 1;\n fclose(f);\n free(p);\n return 0;\n}", false);
 }
+/// A list that grows inside a function: the caller's pointer never changes.
+#[test]
+fn lists_grown_in_a_function() {
+    let add = |sig: &str, end: &str| format!("{sig} {{\n    int *more = realloc(list, (*n + 1) * sizeof(int));\n    if (more == NULL) {{\n        return{};\n    }} else {{\n        more[*n] = x;\n        (*n)++;\n    }}\n    {end}\n}}", if sig.starts_with("int") { " 0" } else { "" });
+    for sig in ["void add(int list[], size_t *n, int x)", "void add(int *list, size_t *n, int x)"] {
+        for end in ["list = more;", "list = more;\n    printf(\"%d\", list[0]);"] {
+            let c = check(&add(sig, end), false);
+            assert_eq!(c.iter().map(|c| (c.line + 1, c.cols, c.kind)).collect::<Vec<_>>(), [(9, (4, 8), MemoryLeak)], "{c:#?}");
+            assert_eq!((c[0].title.as_str(), c[0].was.as_str()), ("The caller of add never gets this new list", "more"));
+        }
+    }
+    assert_eq!(got("void grow(int *p, int n) {\n    p = realloc(p, n);\n}", false), [(2, MemoryLeak)]);
+    // The right ways to do it, and a list that belongs to the function after all.
+    quiet(&add("int *add(int *list, size_t *n, int x)", "list = more;\n    return list;"), false);
+    quiet(&add("int *add(int *list, size_t *n, int x)", "return more;"), false);
+    quiet(&add("void add(int *list, size_t *n, int x)", "list = more;\n    free(list);"), false);
+    quiet(&add("void add(int *list, size_t *n, int x)", "list = more;\n    free(more);"), false);
+    quiet(&add("void add(int *list, size_t *n, int x)", "list = more;\n    keep(more);"), false);
+    quiet(&add("void add(int *list, size_t *n, int x)", "list = more;\n    all.list = list;"), false);
+    quiet(&add("void add(int *&list, size_t *n, int x)", "list = more;"), true);
+    quiet("void add(int **list, size_t *n, int x) {\n    int *more = realloc(*list, (*n + 1) * sizeof(int));\n    if (more == NULL) return;\n    more[(*n)++] = x;\n    *list = more;\n}", false);
+    quiet("int *grow(int *p, int n) {\n    p = realloc(p, n);\n    return p;\n}", false);
+    quiet("void name(std::string s) {\n    char *b = strdup(\"x\");\n    s = b;\n    free(b);\n}", true);
+}
+/// GCC may notice a leak at the end of a function that has nothing to do with it.
+#[test]
+fn gccs_leaks_are_shown_where_the_memory_came_from() {
+    use kasi::toolchain::parse_analysis;
+    let far = "C:\\w\\a.c: In function 'read_number':\nC:\\w\\a.c:62:1: warning: leak of 's.scores' [CWE-401] [-Wanalyzer-malloc-leak]\nC:\\w\\a.c:118:13: note: (1) calling 'add_student' from 'main'\nC:\\w\\a.c:70:23: note: (2) allocated here\nC:\\w\\a.c:82:25: note: (3) allocated here\nC:\\w\\a.c:62:1: note: (4) 's.scores' leaks here; was allocated at (2)\nC:\\w\\a.c:9:5: warning: double-'free' of 'p' [CWE-415] [-Wanalyzer-double-free]\nC:\\w\\a.c:8:5: note: (1) first 'free' here\n";
+    let p = parse_analysis(far);
+    assert_eq!(p.iter().map(|p| (p.file.as_str(), p.line, p.col)).collect::<Vec<_>>(), [("C:\\w\\a.c", 70, 23), ("C:\\w\\a.c", 9, 5)]);
+    // Nothing says where it came from: better quiet than wrong.
+    assert!(parse_analysis("a.c:62:1: warning: leak of 'p' [CWE-401] [-Wanalyzer-malloc-leak]\na.c:62:1: note: (1) 'p' leaks here\n").is_empty());
+}
 #[test]
 fn helper_functions_are_read_too() {
     let show = "void show(FILE *f) {\n    int c;\n    while ((c = fgetc(f)) != EOF) putchar(c);\n}\n";

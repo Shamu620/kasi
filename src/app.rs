@@ -213,7 +213,8 @@ pub struct App {
     recent: Vec<String>,
     panel: Panel,
     problems: Vec<toolchain::Problem>,
-    building: Option<(Receiver<Built>, bool, u64)>,
+    /// The answer to come, whether to run it, and the tab and version it is for.
+    building: Option<(Receiver<Built>, bool, u64, i32)>,
     /// A file on its way to the Recycle Bin.
     deleting: Option<(Receiver<Result<(), String>>, PathBuf)>,
     run: Term,
@@ -1563,7 +1564,7 @@ impl App {
             let _ = tx.send(toolchain::build(&path, &tc, cpp, mode));
             ctx.request_repaint();
         });
-        self.building = Some((rx, run, self.tabs[i].id));
+        self.building = Some((rx, run, self.tabs[i].id, self.tabs[i].buf.version));
     }
     fn poll_build(&mut self) {
         let ctx = self.ctx.clone();
@@ -1598,9 +1599,9 @@ impl App {
                 self.focus_editor = true;
             }
         }
-        let Some((rx, run, id)) = &self.building else { return };
+        let Some((rx, run, id, version)) = &self.building else { return };
         let Ok(b) = rx.try_recv() else { return };
-        let (run, id) = (*run, *id);
+        let (run, id, version) = (*run, *id, *version);
         self.building = None;
         self.tree.refresh();
         self.run.print(&term::crlf(&b.output));
@@ -1634,7 +1635,7 @@ impl App {
             let t = &mut self.tabs[i];
             code = b.critical.iter().map(|c| if c.line < t.buf.lines() { t.buf.line_text(c.line).trim().to_string() } else { String::new() }).collect();
             // Typed on since: the lines may have moved, and a new check is on its way.
-            if !t.buf.dirty() { t.mark(b.critical.clone()) }
+            if t.buf.version == version { t.mark(b.critical.clone()) }
         }
         code.resize(b.critical.len(), String::new());
         if !run {

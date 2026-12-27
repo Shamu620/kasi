@@ -248,13 +248,32 @@ fn analyze(path: &Path, tc: &Toolchain, source: &str) -> Option<std::sync::mpsc:
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(o) = child.wait_with_output() {
-            let mut p = parse_problems(&String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"));
-            // Everything else is in the normal build already.
-            p.retain(|p| p.text.contains("[-Wanalyzer-"));
-            let _ = tx.send(p);
+            let _ = tx.send(parse_analysis(&String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n")));
         }
     });
     Some(rx)
+}
+/// Read what GCC's analyzer says. It reports a leak at the point where it notices it, which can be the end of
+/// an unrelated function. Its notes tell where the memory or file came from, and that is the line to show.
+pub fn parse_analysis(out: &str) -> Vec<Problem> {
+    let lines: Vec<&str> = out.lines().collect();
+    let mut all = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        // Everything else is in the normal build already.
+        let Some(mut p) = parse_problems(l).pop().filter(|p| p.text.contains("[-Wanalyzer-")) else { continue };
+        if p.text.contains("[-Wanalyzer-malloc-leak]") || p.text.contains("[-Wanalyzer-file-leak]") {
+            let notes = || lines[i + 1..].iter().take_while(|l| !l.contains(": warning: ") && !l.contains(": error: ")).filter(|l| l.contains(": note: ("));
+            // "'p' leaks here; was allocated at (2)"
+            let number = notes().find_map(|l| l.split_once(" leaks here; was ")?.1.split_once(" at (")?.1.split(')').next());
+            let from = notes().filter(|l| l.ends_with(" allocated here") || l.ends_with(" opened here") || l.ends_with(" acquired here"));
+            let from = from.filter(|l| number.is_none_or(|n| l.contains(&format!(": note: ({n}) ")))).last();
+            // Without that, any line would be a guess.
+            let Some(q) = from.and_then(|l| parse_problems(&l.replacen(": note: ", ": warning: ", 1)).pop()) else { continue };
+            (p.file, p.line, p.col) = (q.file, q.line, q.col);
+        }
+        all.push(p);
+    }
+    all
 }
 /// GCC's main version, or 0 for clang and anything that will not say. Asked once per compiler.
 fn gcc_version(gcc: &Path) -> u32 {
