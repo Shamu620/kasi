@@ -143,3 +143,99 @@ pub fn check(folds: &mut Vec<Fold>, b: &Buffer) {
         }
     });
 }
+
+/// Ctrl+/. On lines that hold nothing but comment it takes the comment away, whether "//" or "/* ... */".
+/// Other lines get "//" in front.
+pub fn toggle_comment(b: &mut Buffer, lx: &mut Lexer, cpp: bool) {
+    let (from, to) = b.sel_lines();
+    let blank = |b: &Buffer, l: usize| b.line_text(l).trim().is_empty();
+    let off = (from..=to).any(|l| !blank(b, l) || lx.in_comment(b, l, cpp)) && (from..=to).all(|l| blank(b, l) || only_comment(b, lx, l, cpp));
+    // A "/* ... */" is taken as a whole, also when only a part of it is selected.
+    let (mut a, mut z) = (from, to);
+    while a > 0 && lx.in_comment(b, a, cpp) {
+        a -= 1;
+    }
+    while z + 1 < b.lines() && lx.in_comment(b, z + 1, cpp) {
+        z += 1;
+    }
+    if !off {
+        let lines: Vec<usize> = (a..=z).filter(|l| !blank(b, *l)).collect();
+        let col = lines.iter().map(|&l| b.indent_of(l).chars().count()).min().unwrap_or(0);
+        return b.group(|b| {
+            for &l in &lines {
+                let s = b.line_start(l) + col;
+                b.edit_keep(s, s, "// ");
+            }
+        });
+    }
+    // What to cut from each line, and whether a line that is empty afterwards should go too.
+    let mut cuts: Vec<(usize, Vec<(usize, usize)>, bool)> = vec![];
+    for l in a..=z {
+        let text: Vec<char> = b.line_text(l).chars().collect();
+        let mut inside = lx.in_comment(b, l, cpp);
+        let goes_on = l + 1 < b.lines() && lx.in_comment(b, l + 1, cpp);
+        let spans = lx.line(b, l, cpp);
+        let two = |i: usize, x: char, y: char| text.get(i) == Some(&x) && text.get(i + 1) == Some(&y);
+        let (mut cut, mut marks, mut i) = (vec![], false, 0);
+        loop {
+            if inside {
+                let Some(e) = (i..text.len()).find(|k| two(*k, '*', '/')) else { break };
+                let mut s = e;
+                while s > i && text[s - 1] == '*' {
+                    s -= 1;
+                }
+                if s > i && text[s - 1] == ' ' && !text[..s].iter().all(|c| c.is_whitespace()) {
+                    s -= 1;
+                }
+                cut.push((s, e + 2));
+                (inside, marks, i) = (false, true, e + 2);
+                if l > to {
+                    break;
+                }
+            }
+            // The next comment on this line.
+            let Some(s) = spans.iter().filter(|s| s.tok == Tok::Comment && s.end > i).map(|s| s.start.max(i)).next() else { break };
+            let Some(s) = (s..text.len()).find(|k| !text[*k].is_whitespace()) else { break };
+            if two(s, '/', '/') {
+                if l >= from {
+                    cut.push((s, s + 2 + usize::from(text.get(s + 2) == Some(&' '))));
+                }
+                break;
+            }
+            if !two(s, '/', '*') {
+                break;
+            }
+            let closes = (s + 2..text.len()).any(|k| two(k, '*', '/'));
+            let mut e = s + 2;
+            while text.get(e) == Some(&'*') && text.get(e + 1) != Some(&'/') {
+                e += 1;
+            }
+            if text.get(e) == Some(&' ') {
+                e += 1;
+            }
+            // Above the selection only the comment that reaches into it counts.
+            if l >= from || (!closes && goes_on) {
+                cut.push((s, e));
+                (inside, marks, i) = (true, true, e);
+            } else {
+                let Some(k) = (s + 2..text.len()).find(|k| two(*k, '*', '/')) else { break };
+                i = k + 2;
+            }
+        }
+        if !cut.is_empty() {
+            cuts.push((l, cut, marks));
+        }
+    }
+    b.group(|b| {
+        for (l, cut, marks) in cuts.into_iter().rev() {
+            let start = b.line_start(l);
+            for (s, e) in cut.into_iter().rev() {
+                b.edit_keep(start + s, start + e, "");
+            }
+            if marks && blank(b, l) && b.lines() > 1 {
+                // The line held only "/*" or "*/".
+                if l + 1 < b.lines() { b.edit_keep(start, b.line_start(l + 1), "") } else { b.edit_keep(start - 1, b.line_end(l), "") }
+            }
+        }
+    });
+}

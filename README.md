@@ -61,6 +61,10 @@ It follows each path through a function, early returns included, and stays silen
 
 ![A messy C program before and after formatting](assets/screens/format.png)
 
+**Up to three files side by side.** Drag a tab or a file to the side of the text, or press Ctrl+`\`. And rest the pointer on any function to see what it does: one click takes you to its code.
+
+![A C and a C++ file side by side, with a box that describes a function and a button to see its code](assets/screens/beside.png)
+
 **Edit many lines at once, and fold away the rest.** Alt+click puts a cursor on every line you want, and Alt+drag selects a column. Click the arrow beside a function, or a block of comments, to collapse it.
 
 ![Three cursors adding = 0 to three lines of C, and a C++ file with a struct and a function collapsed](assets/screens/editing.png)
@@ -112,6 +116,8 @@ You also need a C/C++ compiler. Kasi finds the MinGW that comes with Code::Block
 | More cursors | Alt+click, or Ctrl+Alt+Up / Ctrl+Alt+Down. Esc goes back to one |
 | Select a column | Alt+drag |
 | Select next / all same words | Alt+J / Ctrl+Shift+L |
+| File beside this one / only this file | Ctrl+`\` / Ctrl+Shift+`\` |
+| Go to the first, second or third file on screen | Ctrl+1, Ctrl+2, Ctrl+3 |
 | Collapse / expand block | Ctrl+Shift+[ / Ctrl+Shift+] |
 | Settings (10 themes, 8 fonts) | Ctrl+, |
 
@@ -131,6 +137,7 @@ Every push builds and tests it on Windows. To build it yourself, install [Rust](
 |---|---|
 | `src/complete.rs` | Suggestions and their order |
 | `src/buffer.rs`, `src/syntax.rs`, `src/fold.rs` | Text, cursors, undo, highlighting and collapsing |
+| `src/hover.rs` | What the box over a name says |
 | `src/update.rs` | Finding, checking and starting updates |
 | `src/clib.rs` | The C library's names and their headers |
 | `src/checks.rs` | Critical mistakes |

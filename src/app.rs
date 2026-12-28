@@ -7,6 +7,7 @@ use crate::store::{self, Backup, Settings};
 use crate::syntax::{self, Lexer};
 use crate::theme::{self, Theme};
 use crate::term::{self, Term};
+use crate::hover::{self, Card};
 use crate::toolchain::{self, Built, Mode, Toolchain};
 use crate::update::{self, Fetch, Release, Trouble};
 use crate::ui::{self, Icon, Tree};
@@ -134,16 +135,47 @@ pub struct Sig {
     pub line: usize,
 }
 pub struct Hover {
+    pub tab: u64,
     pub pos: usize,
     pub at: egui::Pos2,
     pub since: Instant,
-    pub text: Option<String>,
     pub asked: bool,
+    /// clangd's two answers: what it is, and where. Shown once both are in.
+    said: Option<Card>,
+    place: Option<Option<(PathBuf, [usize; 2])>>,
+    pub card: Option<Card>,
+    /// Where its code is, if that is a file Kasi opens, and the words on the button.
+    pub to: Option<(PathBuf, [usize; 2], &'static str)>,
+    /// Where the box was drawn, so the pointer can go there.
+    pub rect: Option<egui::Rect>,
+}
+impl Hover {
+    pub fn new(tab: u64, pos: usize, at: egui::Pos2, asked: bool) -> Hover {
+        Hover { tab, pos, at, since: Instant::now(), asked, said: None, place: None, card: None, to: None, rect: None }
+    }
+}
+/// The most files side by side.
+pub const PANES: usize = 3;
+/// Where a dragged file would go in the text area.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Left,
+    On,
+    Right,
+}
+/// The box for a file's new name.
+struct NewName {
+    path: PathBuf,
+    name: String,
+    error: Option<String>,
+    fresh: bool,
 }
 enum Ask {
     Complete(u64),
     Sig(u64),
     Hover(u64, usize),
+    /// Where the thing under the pointer is.
+    Place(u64, usize),
     Goto,
     /// Tab and the version the edits were made for.
     Format(u64, i32),
@@ -207,6 +239,16 @@ enum Job {
 pub struct App {
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// The files on screen from left to right, by id. The active one is always among them, none is there twice.
+    pub panes: Vec<u64>,
+    /// How wide each is, compared to the others.
+    pub shares: Vec<f32>,
+    /// The place of the active one, so another file takes that same place.
+    slot: usize,
+    pub pane_rects: Vec<(u64, egui::Rect)>,
+    /// A tab being dragged over the text.
+    tab_drag: Option<u64>,
+    new_name: Option<NewName>,
     pub settings: Settings,
     pub theme: &'static Theme,
     dir: PathBuf,
@@ -341,6 +383,12 @@ impl App {
         let mut app = App {
             tabs: vec![],
             active: 0,
+            panes: vec![],
+            shares: vec![],
+            slot: 0,
+            pane_rects: vec![],
+            tab_drag: None,
+            new_name: None,
             theme: th,
             dir: dir.clone(),
             next_id: 1,
@@ -419,6 +467,7 @@ impl App {
             // After an update the same tab is in front, also when others had unsaved text to bring back.
             if let Some(i) = app.tabs.iter().position(|t| t.path.is_some() && t.path == front) { app.active = i }
         }
+        app.restore_panes();
         for f in files {
             app.open(&std::path::absolute(&f).unwrap_or(f));
         }
@@ -565,6 +614,7 @@ impl App {
     pub fn switch(&mut self, i: usize) {
         if i < self.tabs.len() && i != self.active {
             self.active = i;
+            self.arrange();
             self.close_popups();
             // Something in the terminal may have changed it.
             self.check_disk();
@@ -577,7 +627,7 @@ impl App {
         self.want_sig = false;
         self.hover = None;
     }
-    fn tab_by(&self, id: u64) -> Option<usize> {
+    pub fn tab_by(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
     }
     fn set_path(&mut self, id: u64, p: PathBuf) {
@@ -685,9 +735,17 @@ impl App {
     fn drop_tab(&mut self, i: usize) {
         self.lsp_close(i);
         self.job(Job::Remove(std::process::id(), self.tabs[i].id));
-        self.tabs.remove(i);
+        let front = self.tabs[self.active].id;
+        let gone = self.tabs.remove(i).id;
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
+        }
+        if let (true, Some(k)) = (self.panes.len() > 1, self.panes.iter().position(|p| *p == gone)) {
+            // Its place goes to the others; one of those comes to the front.
+            self.forget_pane(k);
+            if front == gone {
+                self.active = self.tab_by(self.panes[k.min(self.panes.len() - 1)]).unwrap_or(self.active);
+            }
         }
         self.close_popups();
         if self.tabs.is_empty() {
@@ -1081,12 +1139,21 @@ impl App {
                 });
             }
             Some(Ask::Hover(tab, pos)) => {
-                let text = r["contents"]["value"].as_str().unwrap_or("").trim().to_string();
-                if ok && !text.is_empty() && self.tabs[self.active].id == tab {
-                    if let Some(h) = self.hover.as_mut().filter(|h| h.pos == pos) {
-                        h.text = Some(text.chars().take(1500).collect());
+                let text = r["contents"]["value"].as_str().unwrap_or("").trim();
+                if ok && !text.is_empty() {
+                    if let Some(h) = self.hover.as_mut().filter(|h| (h.tab, h.pos) == (tab, pos)) {
+                        h.said = Some(hover::parse(text));
                     }
+                    self.describe();
                 }
+            }
+            Some(Ask::Place(tab, pos)) => {
+                let loc = if r.is_array() { &r[0] } else { r };
+                let to = loc["uri"].as_str().and_then(lsp::from_uri).zip(complete::range(&loc["range"]));
+                if let Some(h) = self.hover.as_mut().filter(|h| (h.tab, h.pos) == (tab, pos)) {
+                    h.place = Some(to.map(|(p, r)| (PathBuf::from(p), [r[0], r[1]])));
+                }
+                self.describe();
             }
             Some(Ask::Goto) => {
                 let loc = if r.is_array() { &r[0] } else { r };
@@ -1099,19 +1166,7 @@ impl App {
                     Some((path, rg)) => {
                         let t = &self.tabs[self.active];
                         let from = (t.lsp_path.clone(), t.buf.sel.head);
-                        let same = self.tabs.iter().position(|t| lsp::same_path(&t.lsp_path.to_string_lossy(), &path));
-                        let found = match same {
-                            Some(i) => {
-                                self.switch(i);
-                                true
-                            }
-                            None => self.open(Path::new(&path)),
-                        };
-                        if found {
-                            self.back.push(from);
-                            if self.back.len() > 100 { self.back.remove(0); }
-                            self.jump(rg[0], rg[1]);
-                        }
+                        self.go_to(Path::new(&path), rg[0], rg[1], from);
                     }
                     None => self.say("No definition found"),
                 }
@@ -1378,13 +1433,16 @@ impl App {
                 self.asks.insert(r, Ask::Sig(id));
             }
         }
-        if let Some(h) = self.hover.as_mut().filter(|h| !h.asked && self.tabs[i].opened && h.since.elapsed() >= Duration::from_millis(450)) {
+        if let Some(h) = self.hover.as_mut().filter(|h| !h.asked && h.since.elapsed() >= Duration::from_millis(450)) {
             h.asked = true;
-            let pos = h.pos;
+            let (id, pos) = (h.tab, h.pos);
+            let Some(i) = self.tab_by(id).filter(|i| self.tabs[*i].opened) else { return };
             let params = self.at(i, pos);
             if let Some(l) = &mut self.lsp {
-                let r = l.request("textDocument/hover", params);
+                let r = l.request("textDocument/hover", params.clone());
                 self.asks.insert(r, Ask::Hover(id, pos));
+                let r = l.request("textDocument/definition", params);
+                self.asks.insert(r, Ask::Place(id, pos));
             }
         }
     }
@@ -1525,6 +1583,294 @@ impl App {
             self.focus_editor = true;
             ui.close();
         }
+    }
+
+    /// Both answers are in: decide what the box says.
+    fn describe(&mut self) {
+        let Some(h) = &self.hover else { return };
+        let (Some(said), Some(place)) = (&h.said, &h.place) else { return };
+        let (mut card, tab, pos) = (said.clone(), h.tab, h.pos);
+        let mut to = None;
+        if let Some((path, at)) = place.clone() {
+            let open = self.tabs.iter().position(|t| lsp::same_path(&t.lsp_path.to_string_lossy(), &path.to_string_lossy()));
+            // A file that is not open is read just for this.
+            let text: Vec<String> = match open {
+                Some(_) => vec![],
+                None if std::fs::metadata(&path).is_ok_and(|m| m.len() < 4 << 20) => std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).lines().map(String::from).collect()).unwrap_or_default(),
+                None => vec![],
+            };
+            let line = |l: usize| match open {
+                Some(i) => (l < self.tabs[i].buf.lines()).then(|| self.tabs[i].buf.line_text(l)),
+                None => text.get(l).cloned(),
+            };
+            let func = matches!(card.kind.as_str(), "function" | "instance-method" | "static-method" | "constructor" | "method");
+            let mine = open.is_some() || store::allowed(&path);
+            let name = line(at[0]).map(|l| l.chars().skip(at[1]).take_while(|c| crate::buffer::is_word(*c)).collect::<String>()).unwrap_or_default();
+            let found = hover::above(&line, at[0]).or_else(|| if func { None } else { line(at[0]).and_then(|l| hover::behind(&l)) }).or_else(|| {
+                // The words may stand where the function is announced rather than where its code is.
+                let i = open.filter(|_| func && !name.is_empty())?;
+                let b = &self.tabs[i].buf;
+                hover::announced((0..b.lines()).map(|l| b.line_text(l)), &name).into_iter().find_map(|l| hover::above(&line, l))
+            });
+            card.doc = match found {
+                Some(d) if mine => d,
+                // Library headers have their own ways of writing; clangd reads those better.
+                Some(_) => card.doc,
+                None => String::new(),
+            };
+            let here = self.tab_by(tab).is_some_and(|i| Some(i) == open && self.tabs[i].buf.line_of(pos) == at[0]);
+            if mine && !here {
+                to = Some((path, at, if func && hover::has_body(&line, at[0]) { "See its code" } else { "Go to where it is declared" }));
+            }
+        }
+        card.doc = card.doc.chars().take(1500).collect();
+        if let Some(h) = &mut self.hover {
+            h.card = Some(card);
+            h.to = to;
+        }
+    }
+    /// Show this place, and remember `from` for Go back.
+    fn go_to(&mut self, path: &Path, line: usize, col: usize, from: (PathBuf, usize)) {
+        let found = match self.tabs.iter().position(|t| lsp::same_path(&t.lsp_path.to_string_lossy(), &path.to_string_lossy())) {
+            Some(i) => {
+                self.switch(i);
+                true
+            }
+            None => self.open(path),
+        };
+        if found {
+            self.back.push(from);
+            if self.back.len() > 100 { self.back.remove(0); }
+            self.jump(line, col);
+            self.say("Alt+Left takes you back");
+        }
+    }
+    /// The button in the box was pressed.
+    pub fn follow_hover(&mut self) {
+        let Some(h) = self.hover.take() else { return };
+        let (Some((path, at, _)), Some(i)) = (h.to, self.tab_by(h.tab)) else { return };
+        let from = (self.tabs[i].lsp_path.clone(), h.pos);
+        self.switch(i);
+        self.go_to(&path, at[0], at[1], from);
+    }
+    pub fn toggle_comment(&mut self) {
+        let i = self.active;
+        let t = &mut self.tabs[i];
+        if t.plain {
+            return;
+        }
+        if t.buf.more.is_empty() {
+            crate::fold::toggle_comment(&mut t.buf, &mut t.lx, t.cpp);
+        } else {
+            t.buf.one_per_line();
+            t.buf.each(|b| b.toggle_comment());
+        }
+        self.sync(i);
+    }
+
+    // ---- files side by side ----
+    /// Make the list of files on screen agree with the open tabs, whatever happened since the last frame.
+    pub fn arrange(&mut self) {
+        let front = self.tabs[self.active].id;
+        if !self.panes.contains(&front) {
+            // Another file came to the front: it takes the place of the last one.
+            match self.panes.get_mut(self.slot) {
+                Some(p) => *p = front,
+                None => self.panes.push(front),
+            }
+        }
+        while let Some(k) = (0..self.panes.len()).find(|&k| self.tab_by(self.panes[k]).is_none() || self.panes[..k].contains(&self.panes[k])) {
+            self.forget_pane(k);
+        }
+        while self.panes.len() > PANES {
+            let k = if self.panes[PANES] == front { 0 } else { PANES };
+            self.forget_pane(k);
+        }
+        self.slot = self.panes.iter().position(|p| *p == front).unwrap_or(0);
+        if self.shares.len() != self.panes.len() || self.shares.iter().any(|s| !s.is_finite() || *s < 0.05) {
+            self.shares = vec![1.0; self.panes.len()];
+        }
+    }
+    fn forget_pane(&mut self, k: usize) {
+        self.panes.remove(k);
+        if k < self.shares.len() { self.shares.remove(k); }
+        if self.slot > k { self.slot -= 1 }
+    }
+    /// Put an open file next to `target`, or in its place.
+    fn place(&mut self, id: u64, target: u64, side: Side) {
+        self.arrange();
+        let Some(mut at) = self.panes.iter().position(|p| *p == target) else { return };
+        let was = self.panes.iter().position(|p| *p == id);
+        if side == Side::On {
+            match was {
+                Some(k) => self.panes.swap(k, at),
+                None => self.panes[at] = id,
+            }
+        } else if id == target {
+            // The only file on screen, dragged to one side: its neighbour fills the other.
+            if self.panes.len() > 1 { return }
+            let Some(other) = self.next_hidden() else { return self.say("Open another file, and the two can sit side by side") };
+            self.panes = if side == Side::Left { vec![id, other] } else { vec![other, id] };
+        } else {
+            if was.is_none() && self.panes.len() >= PANES {
+                return self.say("Three files side by side is the most. Close one with its x first");
+            }
+            if let Some(k) = was {
+                self.panes.remove(k);
+                if k < at { at -= 1 }
+            }
+            self.panes.insert(at + usize::from(side == Side::Right), id);
+            if was.is_none() { self.shares.clear() }
+        }
+        if let Some(i) = self.tab_by(id) {
+            self.slot = self.panes.iter().position(|p| *p == id).unwrap_or(0);
+            self.switch(i);
+        }
+        self.arrange();
+    }
+    /// The next open file that is not on screen.
+    fn next_hidden(&self) -> Option<u64> {
+        let n = self.tabs.len();
+        (1..n).map(|k| self.tabs[(self.active + k) % n].id).find(|id| !self.panes.contains(id))
+    }
+    fn beside(&mut self) {
+        self.arrange();
+        if self.panes.len() >= PANES {
+            return self.say("Three files side by side is the most. Close one with its x first");
+        }
+        let front = self.tabs[self.active].id;
+        if let Some(id) = self.next_hidden() {
+            return self.place(id, front, Side::Right);
+        }
+        self.beside_file();
+    }
+    fn beside_file(&mut self) {
+        let front = self.tabs[self.active].id;
+        let mut d = rfd::FileDialog::new().set_title("File to open beside this one").add_filter("C, C++ and text", &store::KINDS);
+        if let Some(p) = self.tabs[self.active].path.as_ref().and_then(|p| p.parent()) { d = d.set_directory(p) }
+        if let Some(p) = d.pick_file() { self.open_at(&p, front, Side::Right) }
+    }
+    fn open_at(&mut self, p: &Path, target: u64, side: Side) {
+        self.arrange();
+        let shown = (self.panes.clone(), self.slot, self.active, self.tabs.len());
+        if !self.open(p) { return }
+        let id = self.tabs[self.active].id;
+        // Opening alone puts it in front; what was on screen stays there.
+        if self.tab_by(target).is_some() && id != target {
+            (self.panes, self.slot) = (shown.0, shown.1);
+            if let Some(i) = self.tab_by(target) { self.active = i }
+            self.place(id, target, side);
+            if !self.panes.contains(&id) && self.tabs.len() > shown.3 {
+                // No room for it: it is still open in its tab.
+                self.focus_editor = true;
+            }
+        } else {
+            self.arrange();
+        }
+    }
+    /// Take a file off the screen; it stays open in its tab.
+    pub fn unplace(&mut self, id: u64) {
+        if self.panes.len() < 2 { return }
+        let Some(k) = self.panes.iter().position(|p| *p == id) else { return };
+        self.forget_pane(k);
+        if self.tabs[self.active].id == id {
+            let next = self.panes[k.min(self.panes.len() - 1)];
+            if let Some(i) = self.tab_by(next) { self.switch(i) }
+        }
+        self.arrange();
+        self.focus_editor = true;
+    }
+    fn remember_view(&mut self) {
+        self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        // By name: files without one are not opened again, so counting tabs would point at the wrong one.
+        let front = &self.tabs[self.active].path;
+        self.settings.active = self.settings.open.iter().position(|p| Some(p) == front.as_ref()).unwrap_or(0);
+        let shown: Vec<_> = self.panes.iter().filter_map(|p| self.tabs.iter().find(|t| t.id == *p)?.path.clone()).collect();
+        let whole = shown.len() == self.panes.len() && shown.len() > 1;
+        self.settings.panes = if shown.len() > 1 { shown } else { vec![] };
+        self.settings.shares = if whole { self.shares.iter().map(|s| (s * 1000.0).round() / 1000.0).collect() } else { vec![] };
+    }
+    fn restore_panes(&mut self) {
+        let ids: Vec<u64> = self.settings.panes.iter().filter_map(|p| self.tabs.iter().find(|t| t.path.as_ref() == Some(p)).map(|t| t.id)).collect();
+        if ids.len() < 2 || self.tabs.is_empty() { return }
+        self.slot = ids.iter().position(|p| *p == self.tabs[self.active].id).unwrap_or(0);
+        self.panes = ids;
+        self.shares = self.settings.shares.clone();
+        self.arrange();
+    }
+
+    // ---- a new name for a file ----
+    fn rename_file(&mut self, old: &Path, typed: &str) -> Result<(), String> {
+        let ext = old.extension().unwrap_or_default().to_string_lossy().to_string();
+        let name = store::with_ext(typed, &ext);
+        if let Some(p) = store::name_problem(&name) {
+            return Err(p.into());
+        }
+        let new = old.with_file_name(&name);
+        let same = |a: &Path, b: &Path| lsp::same_path(&a.to_string_lossy(), &b.to_string_lossy());
+        if new == old {
+            return Ok(());
+        }
+        // Only the size of its letters changes: on Windows that is the same file.
+        if new.exists() && !(cfg!(windows) && same(&new, old)) {
+            return Err(format!("{name} already exists here"));
+        }
+        std::fs::rename(old, &new).map_err(|e| format!("Could not rename it: {e}"))?;
+        if let Some(i) = self.tabs.iter().position(|t| t.path.as_ref().is_some_and(|p| same(p, old))) {
+            let id = self.tabs[i].id;
+            self.set_path(id, new.clone());
+            let t = &mut self.tabs[i];
+            t.mtime = mtime(&new);
+            // The safety copy must know the new name.
+            t.backed_up = -1;
+            t.checked = (None, 0);
+        }
+        for p in self.settings.files.iter_mut().chain(self.back.iter_mut().map(|b| &mut b.0)) {
+            if same(p, old) { *p = new.clone() }
+        }
+        self.tree.refresh();
+        self.say(format!("Renamed to {name}"));
+        Ok(())
+    }
+    fn new_name_window(&mut self, ctx: &egui::Context) {
+        let Some(mut m) = self.new_name.take() else { return };
+        let th = self.theme;
+        let (mut go, mut close) = (false, false);
+        let r = egui::Modal::new(egui::Id::unique("new-name")).frame(card(th).fill(th.panel).shadow(shadow()).inner_margin(egui::Margin::same(20))).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new("Rename file").size(20.0));
+            ui.add_space(8.0);
+            let out = egui::TextEdit::singleline(&mut m.name).font(egui::FontId::proportional(15.0)).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 8)).show(ui);
+            let e = &out.response.response;
+            if e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = true; e.request_focus() }
+            if std::mem::take(&mut m.fresh) {
+                e.request_focus();
+                // The name without its extension is selected, ready to type over.
+                let n = m.name.rsplit_once('.').map_or(m.name.as_str(), |x| x.0).chars().count();
+                let mut s = out.state.clone();
+                s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                s.store(ui.ctx(), e.id);
+            }
+            if e.changed() { m.error = None }
+            if let Some(e) = &m.error { ui.label(RichText::new(e).color(th.error)); }
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new("Rename").color(th.bg)).fill(th.accent).min_size(egui::vec2(84.0, 30.0));
+                go |= ui.add_enabled(!m.name.trim().is_empty(), b).clicked();
+                close |= ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0))).clicked();
+            });
+        });
+        if go && !m.name.trim().is_empty() {
+            match self.rename_file(&m.path.clone(), &m.name) {
+                Ok(()) => close = true,
+                Err(e) => m.error = Some(e),
+            }
+        }
+        if close || r.should_close() {
+            self.focus_editor = true;
+            return;
+        }
+        self.new_name = Some(m);
     }
 
     // ---- moving about ----
@@ -1911,7 +2257,10 @@ impl App {
                 let k = theme::THEMES.iter().position(|t| t.name == self.theme.name).unwrap_or(0);
                 self.set_theme(&theme::THEMES[(k + 1) % theme::THEMES.len()]);
             }
-            Cmd::Comment => if !self.tabs[self.active].plain { self.tabs[self.active].buf.toggle_comment(); self.sync(self.active) }
+            Cmd::Comment => self.toggle_comment(),
+            Cmd::Beside => self.beside(),
+            Cmd::BesideFile => self.beside_file(),
+            Cmd::Single => { let id = self.tabs[self.active].id; self.panes = vec![id]; self.shares.clear(); self.slot = 0; self.focus_editor = true }
         }
     }
     fn set_theme(&mut self, t: &'static Theme) {
@@ -2005,7 +2354,7 @@ impl App {
             })
         };
         let none = Modifiers::NONE;
-        if self.palette.is_some() || self.making.is_some() || self.rename.is_some() {
+        if self.palette.is_some() || self.making.is_some() || self.rename.is_some() || self.new_name.is_some() {
             return;
         }
         let alt = Modifiers::ALT;
@@ -2017,6 +2366,7 @@ impl App {
             (none, Key::F12, Cmd::Definition), (none, Key::F2, Cmd::Rename), (shift, Key::OpenBracket, Cmd::Fold), (shift, Key::OpenCurlyBracket, Cmd::Fold), (shift, Key::CloseBracket, Cmd::Unfold), (shift, Key::CloseCurlyBracket, Cmd::Unfold),
             (alt, Key::J, Cmd::NextSame), (shift, Key::L, Cmd::AllSame), (shift, Key::I, Cmd::Format), (alt, Key::ArrowLeft, Cmd::Back), (ctrl, Key::F, Cmd::Find), (ctrl, Key::H, Cmd::Replace),
             (ctrl, Key::G, Cmd::Line), (ctrl, Key::Backtick, Cmd::Terminal), (shift, Key::M, Cmd::Problems), (ctrl, Key::B, Cmd::Sidebar),
+            (ctrl, Key::Backslash, Cmd::Beside), (shift, Key::Backslash, Cmd::Single), (shift, Key::Pipe, Cmd::Single),
             (ctrl, Key::Comma, Cmd::Settings), (shift, Key::P, Cmd::Palette), (ctrl, Key::Plus, Cmd::Bigger), (ctrl, Key::Equals, Cmd::Bigger),
             (shift, Key::Plus, Cmd::Bigger), (ctrl, Key::Minus, Cmd::Smaller),
         ] {
@@ -2025,6 +2375,11 @@ impl App {
         if let Some(c) = run { return self.exec(c) }
         if hit(ctrl, Key::Tab) { self.switch((self.active + 1) % self.tabs.len()) }
         if hit(shift, Key::Tab) { self.switch((self.active + self.tabs.len() - 1) % self.tabs.len()) }
+        for (k, key) in [Key::Num1, Key::Num2, Key::Num3].into_iter().enumerate() {
+            if hit(ctrl, key) {
+                if let Some(i) = self.panes.get(k).and_then(|p| self.tab_by(*p)) { self.switch(i) }
+            }
+        }
         if hit(none, Key::F3) { self.find_next(false) }
         if hit(Modifiers::SHIFT, Key::F3) { self.find_next(true) }
         if hit(ctrl, Key::Num0) { self.zoom(15.0 - self.settings.font_size) }
@@ -2093,6 +2448,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
         let cmd = std::cell::Cell::new(None);
+        let put = std::cell::Cell::new(None);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let b = |ui: &mut egui::Ui, i: Icon, on: bool, tip: &str, c: Cmd| if ui::icon_button(ui, i, on, th, tip).clicked() { cmd.set(Some(c)) };
@@ -2105,6 +2461,23 @@ impl App {
                 b(ui, Icon::Gear, self.show_settings, "Settings: themes, fonts, compiler (Ctrl+,)", Cmd::Settings);
                 b(ui, Icon::Palette, false, "All commands (Ctrl+Shift+P)", Cmd::Palette);
                 b(ui, Icon::Terminal, self.panel == Panel::Shell, "Terminal (Ctrl+`)", Cmd::Terminal);
+                let side = ui::icon_button(ui, Icon::Beside, self.panes.len() > 1, th, "Files side by side, up to three (Ctrl+\\)");
+                egui::Popup::menu(&side).show(|ui| {
+                    ui.set_min_width(190.0);
+                    if self.panes.len() < PANES {
+                        ui.label(RichText::new("Show beside this one").size(12.5).color(th.dim));
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for t in self.tabs.iter().filter(|t| !self.panes.contains(&t.id)) {
+                                if ui.button(t.name()).clicked() { put.set(Some(t.id)); ui.close() }
+                            }
+                        });
+                        if ui.button("Another file...").clicked() { cmd.set(Some(Cmd::BesideFile)); ui.close() }
+                    }
+                    if self.panes.len() > 1 {
+                        if self.panes.len() < PANES { ui.separator(); }
+                        if ui.add(egui::Button::new("Only this file").shortcut_text("Ctrl+Shift+\\")).clicked() { cmd.set(Some(Cmd::Single)); ui.close() }
+                    }
+                });
                 b(ui, Icon::Search, self.find.open, "Find (Ctrl+F)\nReplace: Ctrl+H", Cmd::Find);
                 ui.add_space(8.0);
                 let running = self.run.running();
@@ -2126,6 +2499,7 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| self.tab_strip(ui));
             });
         });
+        if let Some(id) = put.get() { let front = self.tabs[self.active].id; self.place(id, front, Side::Right) }
         if let Some(c) = cmd.get() { self.exec(c) }
     }
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
@@ -2159,7 +2533,7 @@ impl App {
         }
         self.tab_scroll = self.tab_scroll.clamp(0.0, max);
 
-        let (mut go, mut close, mut only) = (None, None, None);
+        let (mut go, mut close, mut only, mut beside) = (None, None, None, None);
         // Where a dragged tab should move to.
         let mut shift: Option<(usize, usize)> = None;
         let mut x = view.left() - self.tab_scroll;
@@ -2174,7 +2548,11 @@ impl App {
             let on = i == self.active;
             let resp = ui.interact(seen, egui::Id::unique(("tab", t.id)), egui::Sense::click_and_drag());
             let held = resp.dragged_by(egui::PointerButton::Primary);
-            if let (true, Some(at)) = (held, ctx.input(|i| i.pointer.interact_pos())) {
+            if held && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|at| at.y > room.bottom() + 12.0) {
+                // Pulled out of the row of tabs: it can be dropped on the text.
+                self.tab_drag = Some(t.id);
+            } else if let (true, Some(at)) = (held, ctx.input(|i| i.pointer.interact_pos())) {
+                self.tab_drag = None;
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 // Swap once the pointer is past the middle of the neighbour, so uneven tabs never flicker.
                 if i + 1 < widths.len() && at.x > r.right() + GAP + widths[i + 1] * 0.5 {
@@ -2196,6 +2574,10 @@ impl App {
             if on {
                 p.rect(r, 8.0, th.bg, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
                 p.hline(r.left() + 12.0..=r.right() - 12.0, r.bottom() - 1.5, egui::Stroke::new(2.0, th.accent));
+            } else if self.panes.len() > 1 && self.panes.contains(&t.id) {
+                // On screen too, but not the one being typed in.
+                p.rect_filled(r, 8.0, if held || resp.hovered() || near { th.line } else { th.bg });
+                p.hline(r.left() + 12.0..=r.right() - 12.0, r.bottom() - 1.5, egui::Stroke::new(2.0, th.dim.gamma_multiply(0.6)));
             } else if held || resp.hovered() || near {
                 p.rect_filled(r, 8.0, if held { th.sel } else { th.line });
             }
@@ -2214,6 +2596,7 @@ impl App {
             if resp.middle_clicked() { close = Some(i) }
             resp.context_menu(|ui| {
                 if ui.button("Close").clicked() { close = Some(i); ui.close() }
+                if !self.panes.contains(&t.id) && ui.button("Open beside").clicked() { beside = Some(t.id); ui.close() }
                 if self.tabs.len() > 1 && ui.button("Close the others").clicked() { only = Some(t.id); ui.close() }
                 if let Some(p) = &t.path {
                     if ui.button("Copy its path").clicked() { ui.ctx().copy_text(p.display().to_string()); ui.close() }
@@ -2246,6 +2629,7 @@ impl App {
             ctx.request_repaint();
         }
         self.strip = room;
+        if let Some(id) = beside { let front = self.tabs[self.active].id; self.place(id, front, Side::Right) }
         if let Some(i) = go { self.switch(i) }
         if let Some(i) = close { self.close(i) }
         if let Some(id) = only { self.close_others(id) }
@@ -2288,6 +2672,12 @@ impl App {
             let active = self.tabs[self.active].path.clone();
             match self.tree.show(ui, th, active.as_deref()) {
                 Some(ui::Pick::Open(p)) => { self.open(&p); }
+                Some(ui::Pick::Beside(p)) => { let front = self.tabs[self.active].id; self.open_at(&p, front, Side::Right) }
+                Some(ui::Pick::Rename(p)) => {
+                    self.close_popups();
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    self.new_name = Some(NewName { path: p, name, error: None, fresh: true });
+                }
                 Some(ui::Pick::NewIn(d)) => self.ask_new(Some(d)),
                 Some(ui::Pick::Delete(p)) => { self.close_popups(); self.modal = Some(Modal::Delete(p)) }
                 None => {}
@@ -2295,26 +2685,63 @@ impl App {
         }
         if let Some(c) = cmd { self.exec(c) }
     }
-    /// A file being dragged out of the tree: show it under the pointer and open it where it is dropped.
+    /// Where a file dropped here would go: beside the file under the pointer near its sides, otherwise in its place.
+    fn zone(&self, at: egui::Pos2) -> Option<(u64, Side, egui::Rect)> {
+        let (id, r) = self.pane_rects.iter().copied().find(|x| x.1.contains(at))?;
+        let k = (at.x - r.left()) / r.width();
+        let half = egui::vec2(r.width() * 0.5, r.height());
+        Some(match k {
+            _ if self.panes.len() >= PANES => (id, Side::On, r),
+            k if k > 0.65 => (id, Side::Right, egui::Rect::from_min_size(egui::pos2(r.center().x, r.top()), half)),
+            k if k < 0.3 => (id, Side::Left, egui::Rect::from_min_size(r.min, half)),
+            _ => (id, Side::On, r),
+        })
+    }
+    /// A file dragged out of the tree or the tabs: show it under the pointer and open it where it is dropped.
     fn dragging(&mut self, ctx: &egui::Context) {
-        let Some(p) = egui::DragAndDrop::payload::<PathBuf>(ctx) else { return };
+        let tab = self.tab_drag.filter(|id| self.tab_by(*id).is_some());
+        let file = egui::DragAndDrop::payload::<PathBuf>(ctx);
+        if tab.is_none() && file.is_none() {
+            return;
+        }
         let Some(at) = ctx.input(|i| i.pointer.interact_pos()) else { return };
         let th = self.theme;
-        let over = self.text_rect.contains(at) || self.strip.contains(at);
-        if ctx.input(|i| i.pointer.any_released()) {
+        let zone = self.zone(at);
+        let strip = tab.is_none() && self.strip.contains(at);
+        // Released, or the release happened outside the window.
+        if ctx.input(|i| i.pointer.any_released() || !i.pointer.any_down()) {
             egui::DragAndDrop::clear_payload(ctx);
-            if over && !self.covered() {
-                self.open(&p);
+            self.tab_drag = None;
+            if self.covered() {
+                return;
+            }
+            match (tab, file, zone) {
+                (Some(id), _, Some((target, side, _))) => self.place(id, target, side),
+                (None, Some(p), Some((target, Side::On, _))) => {
+                    if let Some(i) = self.tab_by(target) { self.switch(i) }
+                    self.open(&p);
+                }
+                (None, Some(p), Some((target, side, _))) => self.open_at(&p, target, side),
+                (None, Some(p), None) if strip => { self.open(&p); }
+                _ => {}
             }
             return;
         }
+        let over = zone.is_some() || strip;
         ctx.set_cursor_icon(if over { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
         let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragging")));
+        let mut what = "";
         if over {
-            let r = if self.strip.contains(at) { self.strip } else { self.text_rect };
-            top.rect(r.shrink(1.0), 10.0, th.accent.gamma_multiply(0.08), egui::Stroke::new(2.0, th.accent), egui::StrokeKind::Inside);
+            let r = zone.map_or(self.strip, |z| z.2);
+            top.rect(r.shrink(1.0), 10.0, th.accent.gamma_multiply(0.12), egui::Stroke::new(2.0, th.accent), egui::StrokeKind::Inside);
+            if zone.is_some_and(|z| z.1 != Side::On) { what = "   beside" }
         }
-        let g = top.layout_no_wrap(p.file_name().unwrap_or_default().to_string_lossy().to_string(), egui::FontId::proportional(13.5), th.text);
+        let name = match (tab.and_then(|id| self.tab_by(id)), &file) {
+            (Some(i), _) => self.tabs[i].name(),
+            (_, Some(p)) => p.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            _ => String::new(),
+        };
+        let g = top.layout_no_wrap(format!("{name}{what}"), egui::FontId::proportional(13.5), th.text);
         let r = egui::Rect::from_min_size(at + egui::vec2(14.0, 10.0), g.size() + egui::vec2(20.0, 10.0));
         top.rect(r, 6.0, th.panel, egui::Stroke::new(1.0, th.border), egui::StrokeKind::Inside);
         top.galley(r.min + egui::vec2(10.0, 5.0), g, th.text);
@@ -2764,7 +3191,7 @@ impl App {
         self.modal_open() || self.show_settings
     }
     pub fn modal_open(&self) -> bool {
-        self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some() || self.rename.is_some()
+        self.modal.is_some() || self.goto.is_some() || self.palette.is_some() || self.making.is_some() || self.rename.is_some() || self.new_name.is_some()
     }
     // ---- updates ----
     /// Right after starting: say how the last update went, then plan the look for the next.
@@ -3009,8 +3436,7 @@ impl App {
             return;
         }
         self.stored_at = Instant::now();
-        self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
-        self.settings.active = self.active;
+        self.remember_view();
         if self.settings != self.stored {
             self.stored = self.settings.clone();
             self.job(Job::Settings(Box::new(self.stored.clone())));
@@ -3054,7 +3480,7 @@ pub fn shadow() -> egui::Shadow {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
     New, ScratchC, ScratchCpp, Open, OpenFolder, Save, SaveAs, Close, Run, Stop, Build, Mode, Format, Rename, Fold, Unfold, FoldAll, FoldNotes, UnfoldAll, CaretUp, CaretDown, NextSame, AllSame, Definition, Back, Find, Replace, Line,
-    Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment, Update, News,
+    Terminal, Problems, Sidebar, Settings, Palette, Bigger, Smaller, NextTheme, Comment, Update, News, Beside, BesideFile, Single,
 }
 const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Run", "F5", Cmd::Run),
@@ -3080,6 +3506,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Find", "Ctrl+F", Cmd::Find),
     ("Replace", "Ctrl+H", Cmd::Replace),
     ("Comment or uncomment", "Ctrl+/", Cmd::Comment),
+    ("Open a file beside this one", "Ctrl+\\", Cmd::Beside),
+    ("Show only this file", "Ctrl+Shift+\\", Cmd::Single),
     ("New file", "Ctrl+N", Cmd::New),
     ("Quick C file without a name", "", Cmd::ScratchC),
     ("Quick C++ file without a name", "", Cmd::ScratchCpp),
@@ -3105,8 +3533,10 @@ impl App {
         self.poll_build();
         self.poll_delete();
         self.poll_update();
-        let a = self.active;
-        self.tabs[a].check();
+        self.arrange();
+        for k in 0..self.tabs.len() {
+            if self.panes.contains(&self.tabs[k].id) { self.tabs[k].check() }
+        }
         self.backups();
         self.keep_settings();
         if self.zoomed.is_some_and(|t| t.elapsed() > Duration::from_millis(700)) {
@@ -3191,6 +3621,7 @@ impl App {
         self.palette_window(&ctx);
         self.making_window(&ctx);
         self.rename_window(&ctx);
+        self.new_name_window(&ctx);
 
         let t = &self.tabs[self.active];
         let title = format!("{}{} - Kasi", if t.buf.dirty() { "• " } else { "" }, t.name());
@@ -3206,8 +3637,7 @@ impl App {
         } else if self.settings.left == std::process::id() {
             self.update = Update::Going;
         }
-        self.settings.open = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
-        self.settings.active = self.active;
+        self.remember_view();
         let pid = std::process::id();
         for t in &self.tabs {
             // For an update, unsaved text is kept aside and put back by the new version.

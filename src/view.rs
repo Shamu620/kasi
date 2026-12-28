@@ -6,7 +6,7 @@ use crate::syntax::{Span, Tok};
 use crate::theme::Theme;
 use egui::{self, Align2, Color32, Event, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, text::LayoutJob, vec2};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn colour(t: &Theme, k: Tok) -> Color32 {
     match k {
@@ -114,14 +114,36 @@ impl Geo {
 }
 
 impl App {
+    /// The text area: one file, or up to three side by side.
     pub fn editor(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let rect = ui.available_rect_before_wrap();
-        let id = Id::unique("editor");
-        self.text_rect = rect;
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        let area = ui.available_rect_before_wrap();
+        self.text_rect = area;
+        self.arrange();
         // Settings count too: typing must not reach the code behind them.
         let blocked = self.covered();
+        let shown = self.layout(ui, area);
+        // A press on another file brings it to the front first, so the press then works as usual.
+        let any = ctx.input(|i| i.pointer.any_pressed());
+        let mut resps = vec![];
+        for s in &shown {
+            resps.push(ui.interact(s.body, Id::unique(("editor", s.slot)), Sense::click_and_drag()));
+        }
+        let mut hits = vec![];
+        for s in &shown {
+            hits.push(ui.interact(bar_of(s.body), Id::unique(("vbar", s.slot)), Sense::click_and_drag()));
+        }
+        if any && !blocked {
+            if let Some(k) = (0..shown.len()).find(|&k| resps[k].is_pointer_button_down_on() || hits[k].is_pointer_button_down_on()) {
+                if let Some(i) = self.tab_by(shown[k].id).filter(|i| *i != self.active) { self.switch(i) }
+            }
+        }
+        let i = self.active;
+        let Some(k) = shown.iter().position(|s| s.id == self.tabs[i].id) else {
+            ctx.request_repaint();
+            return;
+        };
+        let (resp, rect) = (&resps[k], shown[k].body);
         if std::mem::take(&mut self.focus_editor) && !blocked {
             resp.request_focus();
         }
@@ -129,41 +151,179 @@ impl App {
             resp.request_focus();
         }
         ctx.memory_mut(|m| {
-            m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+            m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
         });
-
-        let font = FontId::monospace(self.settings.font_size);
-        let (cw, rh) = ui.fonts_mut(|f| {
-            let g = f.layout_no_wrap("0".repeat(100), font.clone(), Color32::WHITE);
-            (g.size().x / 100.0, f.row_height(&font))
-        });
-        let lh = (rh * 1.28).round();
-        let i = self.active;
-        let digits = self.tabs[i].buf.lines().to_string().len().max(3);
-        let gutter = (digits as f32 + GUTTER) * cw;
-        let bar = 12.0;
-        let text = Rect::from_min_max(pos2(rect.left() + gutter, rect.top() + 8.0), pos2(rect.right() - bar, rect.bottom() - 6.0));
-        let mut g = Geo { font, cw, lh, text, scroll: self.tabs[i].scroll };
-
+        let mut g = self.geo(ui, i, rect);
         if resp.has_focus() && !blocked {
-            self.keys(&ctx, (text.height() / lh) as usize);
+            self.keys(&ctx, (g.text.height() / g.lh) as usize);
         }
         if i != self.active || self.tabs[i].buf.line_of(self.tabs[i].buf.len()) + 1 != self.tabs[i].buf.lines() {
             ctx.request_repaint();
             return;
         }
-        self.mouse(ui, &resp, &mut g, rect);
+        for (n, s) in shown.iter().enumerate() {
+            let Some(j) = self.tab_by(s.id) else { continue };
+            let mut other = if j == i { None } else { Some(self.geo(ui, j, s.body)) };
+            let g = other.as_mut().unwrap_or(&mut g);
+            self.scrolling(ui, j, &resps[n], &hits[n], g, s.body);
+            self.tabs[j].scroll = g.scroll;
+        }
+        self.mouse(ui, resp, &mut g);
         resp.context_menu(|ui| self.edit_menu(ui));
         if i != self.active {
             ctx.request_repaint();
             return;
         }
-
-        // Keep the caret in view when something moved it, then keep the scroll within the file.
+        self.tabs[i].scroll = g.scroll;
+        self.chips.clear();
+        let mut seen = false;
+        for (n, s) in shown.iter().enumerate() {
+            let Some(j) = self.tab_by(s.id) else { continue };
+            let mut g = self.geo(ui, j, s.body);
+            self.settle(ui, j, &mut g);
+            self.paint(ui, &g, s.body, j, j == i && resp.has_focus());
+            seen |= self.hovering(ui, &resps[n], &g, j);
+            if j == i {
+                self.popups(&ctx, ui, &g, area);
+                let t = &self.tabs[i];
+                if t.path.is_none() && t.buf.is_empty() && !t.buf.dirty() && self.tabs.len() == 1 {
+                    self.start_screen(ui, rect);
+                }
+                if resp.has_focus() {
+                    let b = &self.tabs[i].buf;
+                    let c = Rect::from_min_size(pos2(g.x(ui, b, b.sel.head), g.y(b, b.line_of(b.sel.head))), vec2(1.0, g.lh));
+                    ctx.output_mut(|o| {
+                        o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect: g.text, cursor_rect: c, should_interrupt_composition: false })
+                    });
+                }
+            }
+            if self.hover.as_ref().is_some_and(|h| h.tab == s.id) {
+                self.hover_box(&ctx, &g, area, j);
+            }
+        }
+        if !seen {
+            // The pointer is on none of the texts.
+            let at = ctx.input(|i| i.pointer.interact_pos());
+            if self.hover.as_ref().is_some_and(|h| at.is_none_or(|at| h.at.distance(at) > 14.0 && !h.rect.is_some_and(|r| r.expand(8.0).contains(at)))) {
+                self.hover = None;
+            }
+        }
+    }
+    /// Divide the area. With several files each gets a line with its name, and the edges between them can be dragged.
+    fn layout(&mut self, ui: &egui::Ui, area: Rect) -> Vec<Shown> {
+        const GAP: f32 = 8.0;
+        const HEAD: f32 = 28.0;
+        const LEAST: f32 = 200.0;
+        // In a narrow window only as many as fit, always with the active one.
+        let fit = ((area.width() + GAP) / (LEAST + GAP)).floor().max(1.0) as usize;
+        let front = self.panes.iter().position(|p| *p == self.tabs[self.active].id).unwrap_or(0);
+        let n = self.panes.len().min(fit);
+        let from = front.saturating_sub(n - 1);
+        let slots: Vec<usize> = (from..from + n).collect();
+        if n == 1 {
+            self.pane_rects = vec![(self.panes[front], area)];
+            return vec![Shown { slot: front, id: self.panes[front], body: area }];
+        }
+        let room = area.width() - GAP * (n - 1) as f32;
+        let widths = |shares: &[f32]| {
+            let sum: f32 = slots.iter().map(|k| shares[*k]).sum();
+            // Everyone gets the least; the rest is shared out.
+            let extra = room - LEAST * n as f32;
+            let want: Vec<f32> = slots.iter().map(|k| (shares[*k] / sum * room - LEAST).max(0.0)).collect();
+            let all = want.iter().sum::<f32>().max(0.001);
+            want.iter().map(|w| LEAST + w / all * extra).collect::<Vec<f32>>()
+        };
+        let mut w = widths(&self.shares);
+        let mut x = area.left();
+        for k in 0..n - 1 {
+            x += w[k];
+            let r = Rect::from_min_max(pos2(x - 2.0, area.top()), pos2(x + GAP + 2.0, area.bottom()));
+            let resp = ui.interact(r, Id::unique(("edge", k)), Sense::click_and_drag());
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().vline(x + GAP * 0.5, area.top() + 10.0..=area.bottom() - 10.0, Stroke::new(2.0, self.theme.accent));
+            }
+            if resp.double_clicked() {
+                self.shares = vec![1.0; self.panes.len()];
+            } else if let (true, Some(at)) = (resp.dragged_by(egui::PointerButton::Primary), ui.ctx().input(|i| i.pointer.interact_pos())) {
+                let left = x - w[k];
+                let both = w[k] + w[k + 1];
+                w[k] = (at.x - GAP * 0.5 - left).clamp(LEAST, (both - LEAST).max(LEAST));
+                w[k + 1] = both - w[k];
+                let sum: f32 = slots.iter().map(|k| self.shares[*k]).sum();
+                for (s, w) in slots.iter().zip(&w) {
+                    self.shares[*s] = w / room * sum;
+                }
+                x = left + w[k];
+            }
+            x += GAP;
+        }
+        let mut out = vec![];
+        self.pane_rects.clear();
+        let mut x = area.left();
+        let (mut go, mut close) = (None, None);
+        let th = self.theme;
+        for (k, slot) in slots.into_iter().enumerate() {
+            let r = Rect::from_min_size(pos2(x, area.top()), vec2(w[k], area.height()));
+            x += w[k] + GAP;
+            let id = self.panes[slot];
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else { continue };
+            self.pane_rects.push((id, r));
+            let head = Rect::from_min_size(r.min, vec2(r.width(), HEAD));
+            let on = slot == front;
+            let resp = ui.interact(head, Id::unique(("head", slot)), Sense::click());
+            let xr = Rect::from_center_size(head.right_center() - vec2(16.0, 0.0), vec2(20.0, 20.0));
+            let cross = ui.interact(xr, Id::unique(("head-x", slot)), Sense::click());
+            let p = ui.painter().with_clip_rect(head);
+            let c = if on { th.text } else { th.dim };
+            let (b, bc) = crate::ui::badge(&t.name(), th);
+            p.text(head.left_center() + vec2(16.0, 0.0), Align2::CENTER_CENTER, b, FontId::monospace(11.5), if on { bc } else { bc.gamma_multiply(0.6) });
+            let f = FontId::proportional(13.0);
+            let name = crate::ui::fit(&p, &t.name(), &f, head.width() - 74.0);
+            let used = p.text(head.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, name, f, c);
+            if t.buf.dirty() {
+                p.circle_filled(pos2(used.right() + 10.0, head.center().y), 3.5, th.accent);
+            }
+            if on {
+                p.hline(head.left() + 8.0..=head.right() - 8.0, head.bottom() - 2.0, Stroke::new(2.0, th.accent));
+            }
+            if cross.hovered() {
+                p.rect_filled(xr, 5.0, th.sel);
+            }
+            crate::ui::icon(&p, crate::ui::Icon::Close, xr.center(), 11.0, if cross.hovered() { th.text } else { th.dim });
+            if cross.on_hover_text("Take it off the screen. It stays open in its tab").clicked() {
+                close = Some(id);
+            } else if resp.clicked() {
+                go = Some(id);
+            }
+            out.push(Shown { slot, id, body: Rect::from_min_max(pos2(r.left(), head.bottom() + 2.0), r.max) });
+        }
+        if let Some(i) = go.and_then(|id| self.tab_by(id)) {
+            self.switch(i);
+        }
+        if let Some(id) = close {
+            self.unplace(id);
+            ui.ctx().request_repaint();
+        }
+        out
+    }
+    fn geo(&self, ui: &egui::Ui, i: usize, rect: Rect) -> Geo {
+        let font = FontId::monospace(self.settings.font_size);
+        let (cw, rh) = ui.fonts_mut(|f| {
+            let g = f.layout_no_wrap("0".repeat(100), font.clone(), Color32::WHITE);
+            (g.size().x / 100.0, f.row_height(&font))
+        });
+        let digits = self.tabs[i].buf.lines().to_string().len().max(3);
+        let gutter = (digits as f32 + GUTTER) * cw;
+        let text = Rect::from_min_max(pos2(rect.left() + gutter, rect.top() + 8.0), pos2(rect.right() - 12.0, rect.bottom() - 6.0));
+        Geo { font, cw, lh: (rh * 1.28).round(), text, scroll: self.tabs[i].scroll }
+    }
+    /// Keep the caret in view when something moved it, then keep the scroll within the file.
+    fn settle(&mut self, ui: &egui::Ui, i: usize, g: &mut Geo) {
+        self.refold(i);
+        let (lh, text) = (g.lh, g.text);
         let t = &mut self.tabs[i];
         let head = t.buf.sel.head;
-        self.refold(i);
-        let t = &mut self.tabs[i];
         let (line, max_y) = (t.buf.line_of(head), (t.buf.rows() as f32 * lh - text.height() * 0.5).max(0.0));
         if t.reveal != Reveal::No {
             let y = t.buf.row_of(line) as f32 * lh;
@@ -172,26 +332,12 @@ impl App {
             }
             g.scroll.y = g.scroll.y.min(y - lh).max(y + 2.0 * lh - text.height());
             let x = g.x(ui, &t.buf, head) - text.left() + g.scroll.x;
-            g.scroll.x = g.scroll.x.min((x - 4.0 * cw).max(0.0)).max(x + 6.0 * cw - text.width());
+            g.scroll.x = g.scroll.x.min((x - 4.0 * g.cw).max(0.0)).max(x + 6.0 * g.cw - text.width());
             t.reveal = Reveal::No;
         }
         g.scroll.y = g.scroll.y.clamp(0.0, max_y).round();
         g.scroll.x = g.scroll.x.max(0.0).round();
         t.scroll = g.scroll;
-
-        self.paint(ui, &g, rect, resp.has_focus());
-        self.popups(&ctx, ui, &g, rect);
-        let t = &self.tabs[i];
-        if t.path.is_none() && t.buf.is_empty() && !t.buf.dirty() && self.tabs.len() == 1 {
-            self.start_screen(ui, rect);
-        }
-        if resp.has_focus() {
-            let t = &self.tabs[i];
-            let c = Rect::from_min_size(pos2(g.x(ui, &t.buf, head), g.y(&t.buf, line)), vec2(1.0, lh));
-            ctx.output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect: text, cursor_rect: c, should_interrupt_composition: false })
-            });
-        }
     }
 
     fn keys(&mut self, ctx: &egui::Context, page: usize) {
@@ -375,7 +521,7 @@ impl App {
             Key::D if ctrl => { b.one_per_line(); b.each(|b| b.duplicate()) }
             Key::K if ctrl && shift => { b.one_per_line(); b.each(|b| b.delete_line()) }
             Key::L if ctrl => { let l = b.line_of(b.sel.head); b.select_line(l) }
-            Key::Slash if ctrl && !t.plain => { b.one_per_line(); b.each(|b| b.toggle_comment()) }
+            Key::Slash if ctrl => return self.toggle_comment(),
             _ => return,
         }
         if self.tabs[i].buf.version != v {
@@ -401,14 +547,12 @@ impl App {
         }
     }
 
-    fn mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, g: &mut Geo, rect: Rect) {
-        let i = self.active;
+    /// The wheel, the scroll bar and the shape of the pointer, for every file on screen.
+    fn scrolling(&mut self, ui: &egui::Ui, i: usize, resp: &egui::Response, sb: &egui::Response, g: &mut Geo, rect: Rect) {
         let ctx = ui.ctx();
-        let (at, mods, pressed, down) = ctx.input(|i| (i.pointer.interact_pos(), i.modifiers, i.pointer.primary_pressed(), i.pointer.primary_down()));
-        // Vertical scroll bar.
+        let (at, mods) = ctx.input(|i| (i.pointer.interact_pos(), i.modifiers));
         let lines = self.tabs[i].buf.rows() as f32;
-        let track = Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max);
-        let sb = ui.interact(track, Id::unique("vbar"), Sense::click_and_drag());
+        let track = bar_of(rect);
         if let (true, Some(p)) = (sb.is_pointer_button_down_on(), at) {
             let full = lines * g.lh + g.text.height() * 0.5;
             let thumb = (g.text.height() / full).clamp(0.05, 1.0) * track.height();
@@ -422,7 +566,7 @@ impl App {
             } else if d != Vec2::ZERO {
                 g.scroll -= d;
                 self.hover = None;
-                if d.y.abs() > 1.0 {
+                if d.y.abs() > 1.0 && i == self.active {
                     self.popup = None;
                 }
             }
@@ -434,9 +578,16 @@ impl App {
                 ctx.set_cursor_icon(egui::CursorIcon::Text)
             }
         }
-        let Some(at) = at else { return };
         let max = (lines * g.lh - g.text.height() * 0.5).max(0.0);
         g.scroll.y = g.scroll.y.clamp(0.0, max);
+        g.scroll.x = g.scroll.x.max(0.0);
+    }
+    /// Clicks and selecting, in the file at the front.
+    fn mouse(&mut self, ui: &egui::Ui, resp: &egui::Response, g: &mut Geo) {
+        let i = self.active;
+        let ctx = ui.ctx();
+        let (at, mods, pressed, down) = ctx.input(|i| (i.pointer.interact_pos(), i.modifiers, i.pointer.primary_pressed(), i.pointer.primary_down()));
+        let Some(at) = at else { return };
         if resp.is_pointer_button_down_on() && pressed {
             let line = g.line(&self.tabs[i].buf, at.y);
             let below = at.y > g.y(&self.tabs[i].buf, line) + g.lh;
@@ -526,7 +677,21 @@ impl App {
             self.tabs[i].reveal = Reveal::Near;
             ctx.request_repaint_after(Duration::from_millis(30));
         }
-        // Hover: rest the pointer on a word.
+    }
+    /// Resting the pointer on a word asks about it. True if the pointer is on this text or on the box.
+    fn hovering(&mut self, ui: &egui::Ui, resp: &egui::Response, g: &Geo, i: usize) -> bool {
+        let ctx = ui.ctx();
+        let id = self.tabs[i].id;
+        let mine = self.hover.as_ref().is_some_and(|h| h.tab == id);
+        let (at, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.any_down()));
+        let Some(at) = at else { return false };
+        // On its way to the button, or on the box itself: leave it.
+        if mine && self.hover.as_ref().and_then(|h| h.rect).is_some_and(|r| r.expand(8.0).contains(at)) && !self.covered() {
+            return true;
+        }
+        if !resp.hovered() {
+            return false;
+        }
         let b = &self.tabs[i].buf;
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
             self.pointing = true;
@@ -545,12 +710,13 @@ impl App {
             }
         } else {
             let w = b.word_at(p);
-            let same = self.hover.as_ref().is_some_and(|h| h.pos == p || (w.0 < w.1 && h.pos >= w.0 && h.pos < w.1));
+            let same = mine && self.hover.as_ref().is_some_and(|h| h.pos == p || (w.0 < w.1 && h.pos >= w.0 && h.pos < w.1));
             if !same {
-                self.hover = Some(Hover { pos: p, at, since: Instant::now(), text: None, asked: !b.char(p).is_some_and(is_word) });
+                self.hover = Some(Hover::new(id, p, at, !b.char(p).is_some_and(is_word)));
                 ctx.request_repaint_after(Duration::from_millis(470));
             }
         }
+        true
     }
 
     /// The strip right of the line numbers where the arrows are.
@@ -566,9 +732,10 @@ impl App {
         t.folds.iter().any(|f| f.line == line) || foldable(&t.buf, &mut t.lx, line, &spans, t.cpp)
     }
 
-    fn paint(&mut self, ui: &egui::Ui, g: &Geo, rect: Rect, focus: bool) {
+    fn paint(&mut self, ui: &egui::Ui, g: &Geo, rect: Rect, i: usize, focus: bool) {
         let th = self.theme;
-        let i = self.active;
+        // The one typed in, as opposed to those shown beside it.
+        let main = i == self.active;
         let head = self.tabs[i].buf.sel.head;
         let sel = self.tabs[i].buf.sel;
         let caret_line = self.tabs[i].buf.line_of(head);
@@ -581,11 +748,11 @@ impl App {
         let p = ui.painter_at(rect);
         let inner = p.with_clip_rect(g.text.expand2(vec2(2.0, 4.0)));
         p.rect(rect, 10.0, th.bg, Stroke::new(1.0, th.border), StrokeKind::Inside);
-        if sel.is_empty() && !several {
+        if sel.is_empty() && !several && main {
             p.rect_filled(Rect::from_min_size(pos2(rect.left() + 4.0, g.y(&self.tabs[i].buf, caret_line)), vec2(rect.width() - 8.0, g.lh)), 5.0, th.line);
         }
         let t = &mut self.tabs[i];
-        let pair = if sel.is_empty() && !several && !t.plain { t.lx.matching(&t.buf, head, t.cpp) } else { None };
+        let pair = if sel.is_empty() && !several && !t.plain && main { t.lx.matching(&t.buf, head, t.cpp) } else { None };
         let b = &t.buf;
         // A highlighted range of text, across as many visible lines as it covers.
         let mark = |a: usize, z: usize, c: Color32, tail: bool| {
@@ -602,11 +769,17 @@ impl App {
                 inner.rect_filled(Rect::from_min_max(pos2(x0, g.y(b, l)), pos2(x1, g.y(b, l) + g.lh)), 2.0, c);
             }
         };
-        if self.find.open {
+        if self.find.open && main {
             let (lo, hi) = (b.line_start(first), b.line_end(last.saturating_sub(1)));
             let from = self.find.hits.partition_point(|h| h.1 < lo);
             for h in self.find.hits[from..].iter().take_while(|h| h.0 <= hi && h.1 <= b.len()) {
                 mark(h.0, h.1, th.accent.gamma_multiply(0.28), false);
+            }
+        }
+        if main && sel.is_empty() && !several && !t.plain && self.popup.is_none() {
+            // The other places where the name at the caret is used.
+            for (a, z) in same_name(b, &mut t.lx, head, &seen, t.cpp) {
+                mark(a, z, th.sel.gamma_multiply(0.75), false);
             }
         }
         for s in all.iter().filter(|s| !s.is_empty()) {
@@ -632,7 +805,7 @@ impl App {
                 p.rect_filled(Rect::from_min_max(pos2(rect.left() + 4.0, y + 1.0), pos2(g.text.left() - 1.9 * g.cw, y + g.lh - 1.0)), 5.0, th.error);
             }
             p.text(pos2(g.text.left() - 2.3 * g.cw, y + g.lh * 0.5), Align2::RIGHT_CENTER, l + 1, FontId::monospace(g.font.size * 0.9),
-                if bad { th.bg } else if l == caret_line { th.text } else { th.dim.gamma_multiply(0.8) });
+                if bad { th.bg } else if l == caret_line && main { th.text } else { th.dim.gamma_multiply(0.8) });
             let text = b.line_text(l);
             if text.is_empty() {
                 continue;
@@ -728,7 +901,7 @@ impl App {
         }
         // Scroll bar with marks for problems.
         let full = b.rows() as f32 * g.lh + g.text.height() * 0.5;
-        let track = Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max);
+        let track = bar_of(rect);
         if full > g.text.height() * 1.5 {
             let h = (g.text.height() / full).clamp(0.05, 1.0) * track.height();
             let f = g.scroll.y / (full - g.text.height()).max(1.0);
@@ -739,7 +912,7 @@ impl App {
             let y = track.top() + b.row_of(b.line_of(d.start)) as f32 / b.rows() as f32 * track.height();
             p.rect_filled(Rect::from_min_size(pos2(track.left() + 3.0, y), vec2(7.0, 2.5)), 0.0, if d.error || d.critical { th.error } else { th.warn });
         }
-        self.chips = chips;
+        self.chips.extend(chips);
     }
 
     fn popups(&mut self, ctx: &egui::Context, ui: &egui::Ui, g: &Geo, rect: Rect) {
@@ -872,30 +1045,114 @@ impl App {
                 });
             });
         }
-        if let Some(h) = self.hover.as_ref().filter(|h| self.popup.is_none() && h.since.elapsed() >= Duration::from_millis(430)) {
-            let probs: Vec<_> = self.tabs[i].problems().filter(|d| d.start <= h.pos && h.pos < d.end.max(d.start + 1)).collect();
-            if probs.is_empty() && h.text.is_none() {
-                return;
-            }
-            let line = self.tabs[i].buf.line_of(h.pos);
-            let (y, piv) = if g.y(&self.tabs[i].buf, line) < rect.center().y { (g.y(&self.tabs[i].buf, line) + g.lh + 2.0, Align2::LEFT_TOP) } else { (g.y(&self.tabs[i].buf, line) - 2.0, Align2::LEFT_BOTTOM) };
-            let x = h.at.x.min(rect.right() - 430.0).max(rect.left() + 4.0);
-            egui::Area::new(Id::unique("hover")).order(egui::Order::Foreground).pivot(piv).fixed_pos(pos2(x, y)).interactable(false).show(ctx, |ui| {
-                frame.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                    ui.set_max_width(520.0);
-                    for d in probs {
-                        ui.label(egui::RichText::new(&d.text).color(if d.error || d.critical { th.error } else { th.warn }));
-                        if !d.help.is_empty() {
-                            ui.label(egui::RichText::new(&d.help).color(th.text));
-                        }
+    }
+    /// What the thing under the pointer is, and a button that goes to it.
+    fn hover_box(&mut self, ctx: &egui::Context, g: &Geo, area: Rect, i: usize) {
+        let th = self.theme;
+        let Some(h) = self.hover.as_ref().filter(|h| self.popup.is_none() && h.since.elapsed() >= Duration::from_millis(430)) else { return };
+        let t = &self.tabs[i];
+        let probs: Vec<_> = t.problems().filter(|d| d.start <= h.pos && h.pos < d.end.max(d.start + 1)).collect();
+        if probs.is_empty() && h.card.is_none() {
+            return;
+        }
+        let y = g.y(&t.buf, t.buf.line_of(h.pos));
+        let (y, piv) = if y < area.center().y { (y + g.lh + 2.0, Align2::LEFT_TOP) } else { (y - 2.0, Align2::LEFT_BOTTOM) };
+        let wide = (area.width() - 40.0).clamp(160.0, 520.0);
+        let x = (h.at.x - 28.0).min(area.right() - wide - 26.0).max(area.left() + 4.0);
+        let mono = FontId::monospace(g.font.size * 0.92);
+        let frame = egui::Frame::new().fill(th.panel).stroke(Stroke::new(1.0, th.border)).corner_radius(10.0).shadow(crate::app::shadow()).inner_margin(egui::Margin::symmetric(12, 10));
+        let mut go = false;
+        let r = egui::Area::new(Id::unique("hover")).order(egui::Order::Foreground).pivot(piv).fixed_pos(pos2(x, y)).show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                ui.set_max_width(wide);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for d in &probs {
+                    ui.label(egui::RichText::new(&d.text).color(if d.error || d.critical { th.error } else { th.warn }));
+                    if !d.help.is_empty() {
+                        ui.label(egui::RichText::new(&d.help).color(th.text));
                     }
-                    if let Some(t) = &h.text {
-                        ui.label(egui::RichText::new(t).font(FontId::monospace(g.font.size * 0.88)));
-                    }
-                });
+                }
+                let Some(c) = &h.card else { return };
+                if !probs.is_empty() {
+                    ui.separator();
+                }
+                // The declaration in the colours of the editor.
+                let b = Buffer::new(&c.code);
+                let mut lx = crate::syntax::Lexer::default();
+                for l in 0..b.lines().min(12) {
+                    let mut j = job(&b.line_text(l), &lx.line(&b, l, t.cpp), &mono, th, 0..LONG);
+                    j.wrap.max_width = wide;
+                    ui.add(egui::Label::new(j));
+                }
+                if !c.doc.is_empty() {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| ui.label(egui::RichText::new(&c.doc).size(13.5).color(th.text)));
+                }
+                let note = |ui: &mut egui::Ui, s: String| ui.label(egui::RichText::new(s).size(12.5).color(th.dim));
+                if !c.value.is_empty() {
+                    note(ui, format!("Its value here is {}", c.value));
+                }
+                if !c.from.is_empty() {
+                    note(ui, format!("From {}", c.from));
+                }
+                if let Some((path, _, words)) = &h.to {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding.x = 12.0;
+                        let b = egui::Button::new(egui::RichText::new(*words).size(13.0).color(th.bg)).fill(th.accent).corner_radius(7.0).min_size(vec2(0.0, 26.0));
+                        go = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                        let other = *path != t.path.clone().unwrap_or_default() && t.path.is_some();
+                        note(ui, if other { format!("in {}", path.file_name().unwrap_or_default().to_string_lossy()) } else { "or Ctrl+click it".into() });
+                    });
+                }
             });
+        });
+        if let Some(h) = &mut self.hover {
+            h.rect = Some(r.response.rect);
+        }
+        if go {
+            self.follow_hover();
         }
     }
+}
+/// A file on screen: its place from the left, its tab, and where its text goes.
+struct Shown {
+    slot: usize,
+    id: u64,
+    body: Rect,
+}
+/// The strip for the scroll bar.
+fn bar_of(rect: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max)
+}
+/// Where the name at the caret stands in the lines in sight, if it is there more than once.
+fn same_name(b: &Buffer, lx: &mut crate::syntax::Lexer, head: usize, seen: &[usize], cpp: bool) -> Vec<(usize, usize)> {
+    let (a, z) = b.word_at(head);
+    if z <= a || z - a > 80 || b.char(a).is_some_and(|c| c.is_ascii_digit()) {
+        return vec![];
+    }
+    let name: Vec<char> = b.rope.slice(a..z).chars().collect();
+    let code = |k: Tok| !matches!(k, Tok::Comment | Tok::Str | Tok::Keyword | Tok::Preproc | Tok::Number);
+    let mut out = vec![];
+    let mut own = false;
+    for &l in seen {
+        let text: Vec<char> = b.line_text(l).chars().take(LONG).collect();
+        if text.len() < name.len() {
+            continue;
+        }
+        let start = b.line_start(l);
+        let mut spans = None;
+        for i in 0..=text.len() - name.len() {
+            if text[i..i + name.len()] != name[..] || (i > 0 && is_word(text[i - 1])) || text.get(i + name.len()).is_some_and(|c| is_word(*c)) {
+                continue;
+            }
+            let spans = spans.get_or_insert_with(|| lx.line(b, l, cpp));
+            if spans.iter().find(|s| s.start <= i && i < s.end).is_none_or(|s| code(s.tok)) {
+                own |= start + i == a;
+                out.push((start + i, start + i + name.len()));
+            }
+        }
+    }
+    if own && out.len() > 1 { out } else { vec![] }
 }
 /// First visible row of the list: moves only when the selection would leave the window.
 fn scroll_top(ctx: &egui::Context, sel: usize, n: usize, rows: usize) -> usize {

@@ -23,6 +23,9 @@ pub struct Settings {
     pub compiler_dir: String,
     pub open: Vec<PathBuf>,
     pub active: usize,
+    /// Files shown side by side when Kasi closed, and how wide each was.
+    pub panes: Vec<PathBuf>,
+    pub shares: Vec<f32>,
     pub debug: bool,
     /// Stop before running a program with a critical mistake.
     pub guard: bool,
@@ -46,7 +49,7 @@ pub struct Settings {
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, debug: false, guard: true, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false, updates: true, version: String::new(), updating: String::new(), left: 0, announced: String::new() }
+        Settings { font_size: 15.0, theme: "Kasi Dark".into(), font: "JetBrains Mono".into(), clangd: true, compiler_dir: String::new(), open: vec![], active: 0, panes: vec![], shares: vec![], debug: false, guard: true, kind: 0, sidebar: true, folder: None, files: vec![], size: [1180.0, 760.0], maximized: false, updates: true, version: String::new(), updating: String::new(), left: 0, announced: String::new() }
     }
 }
 impl Settings {

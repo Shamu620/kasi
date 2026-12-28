@@ -769,3 +769,86 @@ fn folds_and_random_edits() {
         }
     }
 }
+/// Ctrl+/ on "/* ... */" takes the comment away instead of adding "//" to it.
+#[test]
+fn uncommenting() {
+    use kasi::fold::toggle_comment;
+    let go = |src: &str, a: (usize, usize), z: (usize, usize)| {
+        let mut b = Buffer::new(src);
+        let (a, z) = (b.pos(a.0, a.1), b.pos(z.0, z.1));
+        b.set_sel(Sel { anchor: a, head: z });
+        let mut lx = Lexer::default();
+        toggle_comment(&mut b, &mut lx, false);
+        let t = b.text();
+        b.undo();
+        assert_eq!(b.text(), src, "one undo step");
+        t
+    };
+    let code = "int a;\n/*\nint b;\n\n  int c; // d\n\n*/\nint e;";
+    let bare = "int a;\nint b;\n\n  int c; // d\n\nint e;";
+    // The whole block, a part of it, only the cursor in it, or in its empty line.
+    for (a, z) in [((1, 0), (6, 2)), ((1, 0), (7, 0)), ((2, 1), (4, 0)), ((2, 3), (2, 3)), ((3, 0), (3, 0)), ((6, 1), (6, 1))] {
+        assert_eq!(go(code, a, z), bare, "{a:?} {z:?}");
+    }
+    assert_eq!(go("/* int a;\n   int b; */\nx", (0, 0), (1, 3)), "int a;\n   int b;\nx");
+    assert_eq!(go("  /* a */ /* b */", (0, 0), (0, 0)), "  a b");
+    assert_eq!(go("/**\n * Hi\n **/", (0, 0), (2, 0)), " * Hi");
+    assert_eq!(go("/**/", (0, 0), (0, 0)), "");
+    assert_eq!(go("/* a */\n// b\n//\n/* c\n*/", (0, 0), (4, 2)), "a\nb\n\nc");
+    // Never closed yet.
+    assert_eq!(go("/*\nint a;", (1, 0), (1, 0)), "int a;");
+    // Code beside a comment is not a comment: it is switched off, with all of a block that starts or ends there.
+    assert_eq!(go("int a; /* x */", (0, 0), (0, 0)), "// int a; /* x */");
+    assert_eq!(go("int a; /* x\n y */ int b;\nint c;", (0, 0), (0, 3)), "// int a; /* x\n//  y */ int b;\nint c;");
+    assert_eq!(go("char *s = \"/*\";\nint b;", (0, 0), (1, 1)), "// char *s = \"/*\";\n// int b;");
+    assert_eq!(go("// char *s = \"/*\";\n// int b;", (0, 0), (1, 1)), "char *s = \"/*\";\nint b;");
+    // Code that has comments itself comes back as it was.
+    let mixed = "int a; // x\n/* y */\n\n    int b; /* z\n    */\n";
+    let mut b = Buffer::new(mixed);
+    b.select_all();
+    for want in ["// int a; // x\n// /* y */\n\n//     int b; /* z\n//     */\n", mixed] {
+        let mut lx = Lexer::default();
+        toggle_comment(&mut b, &mut lx, false);
+        assert_eq!(b.text(), want);
+    }
+    // Anything at all: no crash, and undo brings it back.
+    let mut r = Rng(77);
+    for _ in 0..4000 {
+        let s: String = (0..r.n(14)).map(|_| ["/*", "*/", "//", "\n", "a", " ", "\"", "*", "/", "{", "  x;", "\\", "é"][r.n(13)]).collect();
+        let mut b = Buffer::new(&s);
+        let (x, y) = (r.n(b.len() + 1), r.n(b.len() + 1));
+        b.set_sel(Sel { anchor: x, head: y });
+        toggle_comment(&mut b, &mut Lexer::default(), r.n(2) == 0);
+        assert!(b.sel.anchor <= b.len() && b.sel.head <= b.len());
+        while b.text() != s && b.undo() {}
+        assert_eq!(b.text(), s);
+    }
+}
+/// Only words right above a declaration are its description.
+#[test]
+fn descriptions() {
+    use kasi::hover::*;
+    let src = "// typedef struct {\n//     char *destination;\n// } Input;\n\nvoid clear_buffer(void) {\n}\nvoid a(void) {\n} // end of a\nvoid b(void) {}\n// Adds two numbers.\n// Returns the sum.\nint add(int a, int b);\n/*\n * Doubles\n * a number.\n */\nint\ntwice(int a)\n{ }\n// int old(int a) {\n//     return a;\n// }\nint now(int a) {}\n// -----\nint z;\nint id; // the number on the card\nint next;\nchar *u = \"http://x\"; // a link\n/* one */ int q;\n#define M 1\nint m; /* long\n tail */\nint n;\n// free(p) first\nint o;";
+    let l: Vec<String> = src.lines().map(String::from).collect();
+    let at = |k: usize| l.get(k).cloned();
+    let on = |s: &str| above(&at, l.iter().position(|x| x.contains(s)).unwrap());
+    assert_eq!(on("void clear_buffer"), None);
+    assert_eq!(on("void b("), None);
+    assert_eq!(on("int add"), Some("Adds two numbers.\nReturns the sum.".into()));
+    assert_eq!(on("twice("), Some("Doubles\na number.".into()));
+    for none in ["int now", "int z", "int next", "int q", "int m", "int n;"] {
+        assert_eq!(on(none), None, "{none}");
+    }
+    assert_eq!(on("int o;"), Some("free(p) first".into()));
+    assert_eq!(behind("int id; // the number on the card"), Some("the number on the card".into()));
+    assert_eq!(behind("char *u = \"http://x\"; // a link"), Some("a link".into()));
+    assert_eq!((behind("char *u = \"http://x\";"), behind("// alone")), (None, None));
+    assert_eq!(announced(l.iter().cloned(), "add"), [11]);
+    assert!(has_body(&at, 4) && has_body(&at, 17) && !has_body(&at, 11));
+    let c = parse("### function `strlen`\n\nprovided by `<string.h>`\n\n---\n→ `__size_t`\n\nParameters:\n\n- `const char * __s`\n\nValue = `0`\n\nReturn the length\\_of S.  \nEnd\n\n---\n```cpp\nextern size_t strlen(const char *s)\n```");
+    assert_eq!((c.kind.as_str(), c.from.as_str(), c.value.as_str(), c.doc.as_str(), c.code.as_str()), ("function", "<string.h>", "0", "Return the length_of S.\nEnd", "extern size_t strlen(const char *s)"));
+    let c = parse("### field `id`\n\n---\nType: `int`\n\n---\n```cpp\n// In (anonymous struct)\npublic: int id\n```");
+    assert_eq!((c.code.as_str(), c.doc.as_str()), ("int id", ""));
+    for odd in ["", "x", "### `stdio.h`\n\n/usr/include/stdio.h", "---\n```cpp\n", "\n\n---\n```cpp\n```"] { parse(odd); }
+    assert_eq!(parse("### `stdio.h`\n\n/usr/include/stdio.h").doc, "/usr/include/stdio.h");
+}

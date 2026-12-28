@@ -88,7 +88,7 @@ impl Lsp {
                 "textDocument": {
                     "completion": {"completionItem": {"snippetSupport": true, "deprecatedSupport": true}, "contextSupport": true},
                     "signatureHelp": {"signatureInformation": {"parameterInformation": {"labelOffsetSupport": true}}},
-                    "hover": {"contentFormat": ["plaintext"]},
+                    "hover": {"contentFormat": ["markdown"]},
                     "publishDiagnostics": {"relatedInformation": false}
                 }
             },

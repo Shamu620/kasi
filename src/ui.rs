@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
-    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh, Left, Right, Down, Update,
+    Side, New, Open, Save, Search, Gear, Play, Stop, Terminal, Close, Folder, FolderOpen, Palette, Clear, Problems, Refresh, Left, Right, Down, Update, Beside,
 }
 /// Icons are drawn from lines, so they stay sharp at every size and follow the theme.
 pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
@@ -21,6 +21,10 @@ pub fn icon(p: &egui::Painter, i: Icon, c: Pos2, s: f32, col: Color32) {
         Icon::Side => {
             p.rect_stroke(r((-0.45, -0.38), (0.45, 0.38), 0.0), 2.5, st, StrokeKind::Middle);
             l(&[(-0.14, -0.38), (-0.14, 0.38)]);
+        }
+        Icon::Beside => {
+            p.rect_stroke(r((-0.45, -0.38), (0.45, 0.38), 0.0), 2.5, st, StrokeKind::Middle);
+            l(&[(0.0, -0.38), (0.0, 0.38)]);
         }
         Icon::New => {
             l(&[(0.0, -0.4), (0.0, 0.4)]);
@@ -144,6 +148,9 @@ pub enum Pick {
     /// "New file" was chosen for this folder.
     NewIn(PathBuf),
     Delete(PathBuf),
+    Rename(PathBuf),
+    /// Show it next to the file in front.
+    Beside(PathBuf),
 }
 /// The files of one folder, read only when a level is opened.
 #[derive(Default)]
@@ -231,8 +238,16 @@ impl Tree {
                 p.text(pos2(x + 22.0, r.center().y), Align2::LEFT_CENTER, t, f, c);
                 let place = if *dir { path.clone() } else { path.parent().unwrap_or(&root).to_path_buf() };
                 resp.context_menu(|ui| {
+                    if !*dir && ui.button("Open beside").clicked() {
+                        pick = Some(Pick::Beside(path.clone()));
+                        ui.close();
+                    }
                     if ui.button("New file here").clicked() {
                         pick = Some(Pick::NewIn(place));
+                        ui.close();
+                    }
+                    if !*dir && ui.button("Rename").clicked() {
+                        pick = Some(Pick::Rename(path.clone()));
                         ui.close();
                     }
                     if !*dir && ui.button("Delete").clicked() {
